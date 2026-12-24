@@ -28,7 +28,7 @@ module data_pipeline #(
 
     // global-memory payload bytes (header data_size bit 15)
     output wire                 dma_g_we,
-    output wire [ADDR_BITS-1:0] dma_g_addr,
+    output wire [22:0]          dma_g_addr,
     output wire [7:0]           dma_g_data,
 
     // Instruction memory write ports (from DMA)
@@ -83,6 +83,7 @@ module data_pipeline #(
         .grid_dim(grid_dim),
         .cluster(cluster),
         .g_we(dma_g_we),
+        .g_addr(dma_g_addr),
         .loading(loading)
     );
 
@@ -91,7 +92,6 @@ module data_pipeline #(
     // memory copies at the same address, so the two cores run the same program
     // over identical data (block_id is the only per-core difference). While
     // running, each core owns its own write port.
-    assign dma_g_addr = dma_waddr;
     assign dma_g_data = dma_wdata;
 
     wire                 mem_we    = loading ? dma_we    : gpu_we;

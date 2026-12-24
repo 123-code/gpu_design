@@ -45,12 +45,14 @@ module top #(
     parameter LINK_DIV = 4,
     // Feature switches for a board build (docs/blackwell.md "Board fit").
     // GMEM_ENABLE=0 drops the SDRAM controller, its arbiter, the cores' L1s
-    // and the link (the host CPU needs global memory too).
+    // and the link (the host CPU and the streaming engine need global memory
+    // too).
     parameter TC_ENABLE   = 1,
     parameter TC_KINDS    = 5'b11111,
     parameter TMA_ENABLE  = 1,
     parameter GMEM_ENABLE = 1,
-    parameter LINK_ENABLE = 1
+    parameter LINK_ENABLE = 1,
+    parameter STREAM_ENABLE = 1          // weight-streaming engine (stream_engine.sv)
 ) (
     input  wire       clk,          // 27 MHz crystal  (PIN 4)
     input  wire       uart_rx_in,    // from host       (PIN 70)
@@ -130,7 +132,7 @@ module top #(
     wire [15:0] cpu_idata;
     wire        cpu_launch;
     wire        dma_g_we;             // a payload byte for global memory
-    wire [12:0] dma_g_addr;
+    wire [22:0] dma_g_addr;
     wire [7:0]  dma_g_data;
     // global-memory clients: 0 = core 0, 1 = core 1, 2 = DMA, 3 = host CPU,
     // 4 = stores arriving over the board link
@@ -142,6 +144,9 @@ module top #(
     wire [1:0]  cg_req, cg_ack, cg_rvalid, cg_done;
     wire [31:0] cg_rdata [1:0];
     wire [31:0] sd_rdata;
+    // the weight-streaming engine's own read port on the SDRAM controller
+    wire        sm_req, sm_take, sm_valid;
+    wire [20:0] sm_addr;
     wire        gpu_start, loading; // gpu start is high when the image was loaded loading is high while image is still loading from dma
     wire        instr_we;
     wire [7:0]  instr_waddr;
@@ -223,7 +228,7 @@ module top #(
     gpu #(.BLOCK_DIM(BLOCK_DIM), .THREADS_PER_BLOCK(THREADS_PER_BLOCK),
           .WARPS_PER_CORE(WARPS_PER_CORE),
           .TC_ENABLE(TC_ENABLE), .TC_KINDS(TC_KINDS), .TMA_ENABLE(TMA_ENABLE),
-          .GMEM_ENABLE(GMEM_ENABLE)) uut (
+          .GMEM_ENABLE(GMEM_ENABLE), .STREAM_ENABLE(STREAM_ENABLE)) uut (
         .clk(sys_clk),
         .reset(gpu_reset),
         .enable(gpu_enable),
@@ -254,6 +259,7 @@ module top #(
         .g1_req(cg_req[1]), .g1_we(g_we_c[1]), .g1_addr(g_addr_c[1]), .g1_wdata(g_wdata_c[1]),
         .g1_wbe(g_wbe_c[1]), .g1_ack(cg_ack[1]), .g1_rvalid(cg_rvalid[1]), .g1_rdata(cg_rdata[1]),
         .g1_done(cg_done[1]),
+        .s_req(sm_req), .s_addr(sm_addr), .s_take(sm_take), .s_valid(sm_valid), .s_data(sd_rdata),
         .emit_valid(emit_valid),
         .emit_data(emit_data),
         .emit_ready(emit_ready)
@@ -262,6 +268,8 @@ module top #(
     // ---- global memory: the in-package SDRAM, shared by both cores and the host ----
     // Clients: core 0, core 1 (each already muxing its L1 and copy engine),
     // and the DMA writing a global payload. Round-robin, one op at a time.
+    // The weight-streaming engine does not go through the arbiter: it has the
+    // controller's streaming port, which shares the bus with these by turns.
     wire        sd_req, sd_we, sd_ack, sd_rvalid, sd_done, sd_init_done;
     wire [20:0] sd_addr;
     wire [31:0] sd_wdata;
@@ -269,7 +277,7 @@ module top #(
 
     // DMA byte -> one masked word write (bytes arrive far slower than a write takes)
     reg        dg_req = 1'b0;
-    reg [12:0] dg_addr;
+    reg [22:0] dg_addr;
     reg [7:0]  dg_data;
     always @(posedge sys_clk) begin
         if (sys_reset) dg_req <= 1'b0;
@@ -279,12 +287,12 @@ module top #(
     end
     assign g_req[2]     = dg_req;
     assign g_we_c[2]    = 1'b1;
-    assign g_addr_c[2]  = {10'd0, dg_addr[12:2]};
+    assign g_addr_c[2]  = dg_addr[22:2];
     assign g_wdata_c[2] = {4{dg_data}};
     assign g_wbe_c[2]   = 4'b0001 << dg_addr[1:0];
 
     // ---- board link: each core's global port goes through a router that
-    //      sends stores to bit-15 addresses to the other board ----
+    //      sends stores to 0x8000..0xFFFF to the other board ----
     wire [1:0]  lk_req, lk_ack;
     wire [15:0] lk_addr [1:0];
     wire [15:0] lk_data [1:0];
@@ -353,6 +361,7 @@ module top #(
         .req(sd_req), .we(sd_we), .addr(sd_addr), .wdata(sd_wdata), .wbe(sd_wbe),
         .ack(sd_ack), .rvalid(sd_rvalid), .rdata(sd_rdata), .done(sd_done),
         .init_done(sd_init_done),
+        .s_req(sm_req), .s_addr(sm_addr), .s_take(sm_take), .s_valid(sm_valid),
         .sdram_cke(O_sdram_cke), .sdram_cs_n(O_sdram_cs_n), .sdram_ras_n(O_sdram_ras_n),
         .sdram_cas_n(O_sdram_cas_n), .sdram_we_n(O_sdram_wen_n), .sdram_ba(O_sdram_ba),
         .sdram_addr(O_sdram_addr), .sdram_dqm(O_sdram_dqm), .sdram_dq(IO_sdram_dq)
@@ -363,6 +372,7 @@ module top #(
         assign sd_req = 1'b0; assign sd_we = 1'b0; assign sd_addr = 21'd0;
         assign sd_wdata = 32'd0; assign sd_wbe = 4'd0;
         assign sd_ack = 1'b0; assign sd_rvalid = 1'b0; assign sd_done = 1'b0;
+        assign sm_take = 1'b0; assign sm_valid = 1'b0;
         // SDRAM pins idle (deselected)
         assign O_sdram_cke = 1'b0; assign O_sdram_cs_n = 1'b1; assign O_sdram_ras_n = 1'b1;
         assign O_sdram_cas_n = 1'b1; assign O_sdram_wen_n = 1'b1; assign O_sdram_ba = 2'd0;
@@ -415,7 +425,7 @@ module top #(
         // word asked for; writes are one masked word.
         assign g_req[3]     = b_req && sel_gmem && !g_issued;
         assign g_we_c[3]    = b_we;
-        assign g_addr_c[3]  = b_we ? {1'b0, b_addr[21:2]} : {1'b0, b_addr[21:4], 2'b00};
+        assign g_addr_c[3]  = b_we ? b_addr[22:2] : {b_addr[22:4], 2'b00};
         assign g_wdata_c[3] = b_wdata;
         assign g_wbe_c[3]   = b_wbe;
         reg [1:0] beat;

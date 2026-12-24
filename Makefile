@@ -6,12 +6,13 @@ IVERILOG  ?= iverilog
 VVP       ?= vvp
 VERILATOR ?= verilator
 
-.PHONY: regress regress-full fuzz-tc sim-mlc sim-subset sim-grid sim-smem sim-mma sim-mma-all sim-tma sim-sdram sim-global sim-cluster sim-cpi sim-drain sim-host sim-link mlc sim-mlp2 run-mlp2 drill drill-peek sim sim-vl sim-loadrun sim-divergence sim-divmerge sim-warps sim-mac32 sim-mlp build build-oss build-oss-max flash flash-oss flash-oss-max flash-persist bench asm demo record clean run-jpp sim-nn sim-mnist-jpp sim-jpp-features sim-mnist-jpp-full run-mnist-jpp sim-raycast run-raycast sim-hdmi build-oss-hdmi flash-oss-hdmi
+.PHONY: regress regress-full fuzz-tc sim-mlc sim-subset sim-grid sim-smem sim-mma sim-mma-all sim-tma sim-sdram sim-global sim-cluster sim-cpi sim-drain sim-host sim-link sim-stream sim-l1 sim-wide mlc sim-mlp2 run-mlp2 drill drill-peek sim sim-vl sim-loadrun sim-divergence sim-divmerge sim-warps sim-mac32 sim-mlp build build-oss build-oss-max flash flash-oss flash-oss-max flash-persist bench asm demo record clean run-jpp sim-nn sim-mnist-jpp sim-jpp-features sim-mnist-jpp-full run-mnist-jpp sim-raycast run-raycast sim-hdmi build-oss-hdmi flash-oss-hdmi
 
 # Regression: every self-checking testbench that runs in a few seconds.
 # regress-full adds the minute-scale end-to-end sims and a short fuzz.
 REGRESS = sim-loadrun sim-divergence sim-divmerge sim-warps sim-mac32 sim-mlp \
-          sim-nn sim-mnist-jpp sim-jpp-features sim-grid sim-smem sim-mma-all sim-tma sim-sdram sim-global sim-cluster sim-cpi sim-drain sim-host sim-link sim-subset
+          sim-nn sim-mnist-jpp sim-jpp-features sim-grid sim-smem sim-mma-all sim-tma sim-sdram sim-global sim-cluster sim-cpi sim-drain sim-host sim-link \
+          sim-stream sim-l1 sim-wide sim-subset
 REGRESS_FULL = $(REGRESS) sim-mlp2 sim-mnist-jpp-full sim-raycast sim-hdmi
 regress:        ## Run the fast self-checking testbenches; stops at the first FAIL
 	@python3 test/regress.py $(REGRESS)
@@ -255,6 +256,26 @@ sim-global:     ## Global memory: SDRAM + L1 + LDG/STG + TMAG->MMA, 4 blocks sha
 	cd software && cargo run --quiet -- build/global.asm build/global.hex > /dev/null
 	$(IVERILOG) -g2012 -s tb -o sim_global test/tb_global.sv test/sdram_model.sv src/*.sv
 	$(VVP) sim_global
+
+sim-stream:     ## Weight-streaming engine + SDRAM controller: random commands, 5 competing clients, bandwidth floor
+	$(IVERILOG) -g2012 -s tb -o sim_stream test/tb_stream.sv test/sdram_model.sv src/sdram_ctrl.sv \
+	  src/mem_arb.sv src/stream_engine.sv src/main_memory.sv
+	$(VVP) sim_stream +N=24
+
+sim-l1:         ## The L1 cache alone: random loads and stores over pages that collide in every set
+	$(IVERILOG) -g2012 -s tb -o sim_l1 test/tb_l1.sv src/l1_cache.sv
+	$(VVP) sim_l1
+
+sim-wide:       ## 8 MB of global memory (GPAGE, load frames, TMAG over 64 KB) and SMV / SWAIT under load, whole chip
+	@mkdir -p software/build
+	@for k in wide smv; do \
+	  (cd software && python3 gen_stream_test.py $$k --out build/$$k && \
+	   cargo run --quiet -- build/$$k.asm build/$$k.hex > /dev/null && \
+	   python3 gen_stream_test.py link --out build/$$k) || exit 1; \
+	done
+	$(IVERILOG) -g2012 -s tb -o sim_wide test/tb_wide.sv test/sdram_model.sv src/*.sv
+	$(VVP) sim_wide +prefix=software/build/wide
+	$(VVP) sim_wide +prefix=software/build/smv +busy
 
 sim-cluster:    ## Clusters: DSMEM stores/loads across the core pair, CBAR, MMA2 (B split over both cores), s8 + mxf4
 	@mkdir -p software/build

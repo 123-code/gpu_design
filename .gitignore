@@ -84,4 +84,7 @@ sim_link
 .ystmp/
 sim_subset
 sim_mlc
+sim_stream
+sim_l1
+sim_wide
 oss_build/board/

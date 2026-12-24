@@ -6,4 +6,5 @@ module cfg;
     defparam tb.dut.TMA_ENABLE  = 0;
     defparam tb.dut.GMEM_ENABLE = 0;
     defparam tb.dut.LINK_ENABLE = 0;
+    defparam tb.dut.STREAM_ENABLE = 0;
 endmodule

@@ -54,7 +54,8 @@ module mem_arb #(
     always @(*) begin
         any = 1'b0; sel = '0;
         for (k = N; k >= 1; k = k - 1) begin
-            idx = (last + k) % N;
+            idx = last + k;                 // (last + k) % N without a divider:
+            if (idx >= N) idx = idx - N;    // last + k is at most 2N - 1
             if (c_req[idx]) begin any = 1'b1; sel = idx[IW-1:0]; end
         end
     end

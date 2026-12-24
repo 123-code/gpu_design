@@ -76,6 +76,20 @@ module core #(
     input  wire [31:0] g_rdata,
     input  wire        g_done,
 
+    // Weight-streaming engine (stream_engine.sv; one, shared by both cores):
+    // SMV hands it a descriptor address, and it borrows this core's
+    // data-memory ports to load activations and store results.
+    output wire        sm_start,
+    output wire [12:0] sm_desc,
+    input  wire        sm_busy,
+    input  wire        sm_rd_req,
+    input  wire [12:0] sm_rd_addr,
+    output wire        sm_rd_gnt,        // the byte is on mem_rdata next cycle
+    input  wire        sm_wr_hold,
+    input  wire        sm_we,
+    input  wire [12:0] sm_waddr,
+    input  wire [7:0]  sm_wdata,
+
     // Debug tap: thread 0's R3 (the accumulator) for the LED display
     output wire [7:0] result,
     // Debug tap: the scheduler FSM state, for hardware bring-up visibility
@@ -130,6 +144,8 @@ module core #(
     wire decoded_mma, decoded_tcfg, decoded_tld, decoded_tldq, decoded_tc_op;
     wire tc_busy;
     wire decoded_tma, decoded_tmawait, decoded_tma_global;
+    wire decoded_smv, decoded_swait;
+    wire decoded_gpage;
     wire decoded_global;   // LDG/STG
     wire decoded_cbar, decoded_mma2;
     wire sched_done;       // every warp retired (done also waits for in-flight work)
@@ -199,6 +215,9 @@ module core #(
         .decoded_tma(decoded_tma),
         .decoded_tmawait(decoded_tmawait),
         .decoded_tma_global(decoded_tma_global),
+        .decoded_smv(decoded_smv),
+        .decoded_swait(decoded_swait),
+        .decoded_gpage(decoded_gpage),
         .decoded_global(decoded_global),
         .decoded_cbar(decoded_cbar),
         .decoded_mma2(decoded_mma2),
@@ -229,6 +248,8 @@ module core #(
         .tc_busy(tc_busy),
         .decoded_tma_op(decoded_tma || decoded_tmawait),
         .tma_busy(tma_busy),
+        .decoded_sm_op(decoded_smv || decoded_swait),
+        .sm_busy(sm_busy),
         .decoded_pc_mux(decoded_pc_mux),
         .decoded_immediate(decoded_immediate[7:0]), // branch target is PC-domain (8-bit)
         .branch_votes(branch_votes),
@@ -285,9 +306,11 @@ module core #(
     wire [DATA_BITS-1:0] active_alu_out [THREADS_PER_BLOCK-1:0];
 
     // Flattened arrays for LSU Arbiter
-    // LSU addresses are 16 bits (the global space is 64 KB); main memory
-    // uses the low ADDR_BITS, shared memory the low 10.
-    localparam LA = 16;
+    // LSU addresses are 23 bits: the 8 MB global space, as a per-lane page
+    // (GPAGE) and a 16-bit register. Main memory uses the low ADDR_BITS,
+    // shared memory the low 10.
+    localparam LA = 23;
+    wire [6:0] lsu_gpage [WARPS_PER_CORE-1:0][THREADS_PER_BLOCK-1:0];
     wire [WARPS_PER_CORE*THREADS_PER_BLOCK-1:0] lsu_req;
     wire [LA-1:0] lsu_addr [WARPS_PER_CORE*THREADS_PER_BLOCK-1:0];
     wire [1:0] lsu_space [WARPS_PER_CORE*THREADS_PER_BLOCK-1:0];
@@ -378,7 +401,8 @@ module core #(
     // LDG/STG go through a 256-byte L1 (l1_cache.sv). The L1 and the copy
     // engine (TMAG line reads) share the core's one port to global memory.
     wire        l1_rd_req, l1_rd_ack, l1_wr_req, l1_wr_ack;
-    wire [15:0] l1_rd_addr, l1_rd_data, l1_wr_addr, l1_wr_data;
+    wire [22:0] l1_rd_addr, l1_wr_addr;
+    wire [15:0] l1_rd_data, l1_wr_data;
     wire        l1m_req, l1m_we, l1m_ack, l1m_rvalid, l1m_done;
     wire [20:0] l1m_addr;
     wire [31:0] l1m_wdata;
@@ -405,9 +429,9 @@ module core #(
 
     // The block is done when every warp has retired AND nothing it started
     // is still in flight: a posted store in the L1 write buffer, a TMA copy,
-    // an async MMA. Otherwise the dispatcher's reset for the next block (or
-    // the host reading results) could overtake them.
-    assign done = sched_done && l1_idle && !tma_busy && !tc_busy;
+    // an async MMA, a streaming command. Otherwise the dispatcher's reset for
+    // the next block (or the host reading results) could overtake them.
+    assign done = sched_done && l1_idle && !tma_busy && !tc_busy && !sm_busy;
     wire        engm_req, engm_ack, engm_rvalid, engm_done;
     wire [20:0] engm_addr;
     wire [1:0]  gp_ack, gp_rvalid, gp_done;
@@ -468,13 +492,31 @@ module core #(
     assign sh_wdata = eng_sh_we ? eng_sh_wdata : arb_sh_wdata;
     assign sh_wbe   = eng_sh_we ? eng_sh_wbe   : arb_sh_wbe;
 
-    // main-memory read port: copy engine or LSU read arbiter
+    // main-memory read port: copy engine, LSU read arbiter, or streaming
+    // engine. The first asks the arbiter to stand back (hold); the streaming
+    // engine does not, it takes the cycles the other two leave free. (An LSU
+    // load occupies the port 2 cycles in 3 at most, so it always gets some.)
     wire [ADDR_BITS-1:0] arb_mem_raddr;
     wire                 arb_mem_busy;
     wire                 eng_rd_req, eng_rd_gnt;
     wire [ADDR_BITS-1:0] eng_rd_addr;
     assign eng_rd_gnt = eng_rd_req && !arb_mem_busy;
-    assign mem_raddr  = eng_rd_gnt ? eng_rd_addr : arb_mem_raddr;
+    assign sm_rd_gnt  = sm_rd_req && !eng_rd_req && !arb_mem_busy;
+    assign mem_raddr  = eng_rd_gnt ? eng_rd_addr
+                      : sm_rd_gnt  ? sm_rd_addr
+                      :              arb_mem_raddr;
+    // main-memory write port: the streaming engine stores only while it holds
+    // off the LSU write arbiter's main-memory grants (sm_wr_hold)
+    wire                 arb_mem_we;
+    wire [ADDR_BITS-1:0] arb_mem_waddr;
+    wire [7:0]           arb_mem_wdata;
+    assign mem_we    = sm_we | arb_mem_we;
+    assign mem_waddr = sm_we ? sm_waddr : arb_mem_waddr;
+    assign mem_wdata = sm_we ? sm_wdata : arb_mem_wdata;
+
+    // SMV: the descriptor address comes from thread 0 (uniform)
+    assign sm_start = decoded_smv && (core_state == UPDATE_STATE);
+    assign sm_desc  = rs_bus[current_warp][0][12:0];
     wire [7:0]  sh_raddr;
     wire [31:0] sh_rdata;
     wire [7:0]  arb_sh_raddr;
@@ -526,6 +568,7 @@ module core #(
         .wdata_p(wdata_pk),
         .space_p(wspace_pk),
         .hold(eng_wr_req),
+        .mem_hold(sm_wr_hold),
         .g_wreq(l1_wr_req),
         .g_waddr(l1_wr_addr),
         .g_wdata(l1_wr_data),
@@ -538,9 +581,9 @@ module core #(
         .x_waddr(xw_addr),
         .x_wdata(xw_data),
         .x_wack(xw_ack),
-        .mem_we(mem_we),
-        .mem_waddr(mem_waddr),
-        .mem_wdata(mem_wdata),
+        .mem_we(arb_mem_we),
+        .mem_waddr(arb_mem_waddr),
+        .mem_wdata(arb_mem_wdata),
         .sh_we(arb_sh_we),
         .sh_waddr(arb_sh_waddr),
         .sh_wdata(arb_sh_wdata),
@@ -748,8 +791,8 @@ module core #(
             .dst(rt_bus[current_warp][0][9:0]),
             .nwords((decoded_immediate[5:3] == 3'd0) ? 4'd8 : {1'b0, decoded_immediate[5:3]}),
             .hold(sh_rd_hold),
-        .src_global(decoded_tma_global),
-            .gsrc(rs_bus[current_warp][0]),
+            .src_global(decoded_tma_global),
+            .gsrc({lsu_gpage[current_warp][0], rs_bus[current_warp][0]}),
             .busy(tma_busy),
             .m_req(engm_req),
             .m_addr(engm_addr),
@@ -905,6 +948,7 @@ module core #(
                     .decoded_wbase_add(decoded_wbase_add),
                     .decoded_shared(decoded_shared),
                     .decoded_global(decoded_global),
+                    .decoded_gpage(decoded_gpage),
                     .decoded_immediate(decoded_immediate),
 
                     .rs(rs_bus[w][i]),
@@ -928,6 +972,7 @@ module core #(
                     // Only the warp that currently owns the UART sees the ack.
                     .emit_ready((emit_owned && emit_owner == w) ? emit_ready : 1'b0),
 
+                    .gpage(lsu_gpage[w][i]),
                     .lsu_state(lsu_states[w][i]),
                     .lsu_out(lsu_out_bus[w][i])
                 );

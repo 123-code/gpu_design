@@ -2,7 +2,7 @@
 `timescale 1ns/1ns
 
 module lsu #(
-    parameter ADDR_BITS = 13,
+    parameter ADDR_BITS = 23,         // global byte address = {7-bit page, 16-bit register}
     parameter DATA_BITS = 16          // register-side datapath width; memory stays byte-wide
 ) (//clock, reset and enable wires
     input wire clk,
@@ -19,6 +19,7 @@ module lsu #(
     input wire decoded_wbase_add,        // 1 = WBASE slide read window forward (write base += immediate)
     input wire decoded_shared,           // 1 = LDS/STS: the shared-memory address space
     input wire decoded_global,           // 1 = LDG/STG: global (SDRAM) memory, via the L1
+    input wire decoded_gpage,            // 1 = GPAGE: rs is this lane's global page
     input wire [DATA_BITS-1:0] decoded_immediate,  // amount to add to a base
 
     // Data Pins (From Registers)
@@ -49,6 +50,8 @@ module lsu #(
     output reg [7:0] emit_data,//data to be sent to UART
     input  wire      emit_ready,//UART accepts the data
 
+    output reg [6:0] gpage,              // upper bits of this lane's global addresses
+
     // Output back to Thread
     output reg [1:0] lsu_state,          // broadcasts LSU state to scheduler
     output reg [DATA_BITS-1:0] lsu_out   // data goes to this register when read is finished (zero-extended byte)
@@ -60,8 +63,14 @@ module lsu #(
     // Two independent pointers let a kernel READ one region (e.g. the image) and
     // WRITE another (e.g. the conv feature map) without reloading constants.
     // Both move in small ADDB/WBASE steps (forward only).
-    reg [ADDR_BITS-1:0] base;    // read base  (ADDB)
-    reg [ADDR_BITS-1:0] wbase;   // write base (WBASE)
+    reg [DATA_BITS-1:0] base;    // read base  (ADDB)
+    reg [DATA_BITS-1:0] wbase;   // write base (WBASE)
+    // Registers hold 16 bits and the SDRAM is 8 MB, so global addresses take
+    // their upper 7 bits from a per-lane page register (GPAGE, 0 at reset).
+    localparam PB = ADDR_BITS - DATA_BITS;
+    wire [ADDR_BITS-1:0] g_addr = {gpage[PB-1:0], rs};
+    wire [DATA_BITS-1:0] r_addr = base + rs;
+    wire [DATA_BITS-1:0] w_addr = wbase + rs;
     reg active_is_read;
     reg active_is_write;
     reg active_is_shared;
@@ -73,6 +82,7 @@ module lsu #(
             lsu_out <= 0;
             base <= 0;
             wbase <= 0;
+            gpage <= 7'd0;
             
             emit_valid <= 0;
             emit_data <= 0;
@@ -93,9 +103,13 @@ module lsu #(
         end else if (enable) begin
             // Base pointers only update if THIS warp is active and in UPDATE state
             if (decoded_base_add && core_state == 4'b0111 && warp_active)
-                base <= base + decoded_immediate[ADDR_BITS-1:0];
+                base <= base + decoded_immediate;
             if (decoded_wbase_add && core_state == 4'b0111 && warp_active)
-                wbase <= wbase + decoded_immediate[ADDR_BITS-1:0];
+                wbase <= wbase + decoded_immediate;
+            // GPAGE is a register value, so (unlike the uniform bases) a lane
+            // that is masked off keeps its own page.
+            if (decoded_gpage && core_state == 4'b0111 && warp_active && thread_active)
+                gpage <= rs[6:0];
 
             case (lsu_state)
                 // ---- 00 IDLE: wake at REQUEST, capture read/write intent ----
@@ -122,17 +136,18 @@ module lsu #(
                     if (active_is_read) begin
                         // LDS addresses shared memory directly (no base);
                         // LDR is base-relative into main memory.
-                        // LDG addresses global memory directly too.
+                        // LDG addresses global memory: page and register.
                         mem_valid <= 1'b1;
                         mem_space <= active_is_global ? 2'd2 : {1'b0, active_is_shared};
-                        mem_addr  <= (active_is_shared || active_is_global) ? rs[ADDR_BITS-1:0]
-                                                                            : base + rs[ADDR_BITS-1:0];
+                        mem_addr  <= active_is_global ? g_addr
+                                   : active_is_shared ? {{PB{1'b0}}, rs}
+                                   :                    {{PB{1'b0}}, r_addr};
                         lsu_state <= 2'b10;
                     end else begin
                         if (active_is_shared || active_is_global) begin
                             we_req    <= 1'b1;             // STS / STG: halfword
                             we_space  <= active_is_global ? 2'd2 : 2'd1;
-                            waddr     <= rs[ADDR_BITS-1:0];
+                            waddr     <= active_is_global ? g_addr : {{PB{1'b0}}, rs};
                             wdata     <= rt;
                             lsu_state <= 2'b10;
                         end else if (rs == MMIO_TX) begin
@@ -142,7 +157,7 @@ module lsu #(
                         end else begin
                             we_req    <= 1'b1;             // request a BRAM write
                             we_space  <= 2'd0;
-                            waddr     <= wbase + rs[ADDR_BITS-1:0];
+                            waddr     <= {{PB{1'b0}}, w_addr};
                             wdata     <= rt;               // byte-wide memory: low byte lands
                             lsu_state <= 2'b10;            // wait for the arbiter grant
                         end
