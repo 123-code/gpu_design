@@ -2,6 +2,20 @@
 `timescale 1ns/1ns
 
 //stack bytres neatly into sram 
+//
+// Two kinds of frame, told apart by the instr_size field:
+//
+//   run frame  : [instr_size | gridDim<<9][data_size | flags][program][payload]
+//                instr_size <= 256. The payload lands at address 0 (of the data
+//                memories, or of global memory with flag bit 15) and the GPU
+//                starts.
+//   load frame : [511][data_size | bit 15][address, 3 bytes][payload]
+//                The payload lands at `address` and nothing starts; the next
+//                frame may follow at once. This is how a host fills the 8 MB
+//                of global memory: weights go in as many load frames as they
+//                need, then a run frame launches the kernel that uses them.
+//
+// All fields are little-endian.
 
 module dma_controller #(
     //13 wires for the addresses
@@ -20,7 +34,7 @@ module dma_controller #(
 
     // _memory write ports the dma drives
     output reg                  mem_we,   //spikes to one, for one clock cycle, sram saves memwdata into memwaddr
-    output reg  [ADDR_BITS-1:0] mem_waddr, //write address, defining location in sram
+    output wire [ADDR_BITS-1:0] mem_waddr, //write address, defining location in sram
     output reg  [7:0]           mem_wdata, //8 bit wire carrying the pixel 
 
     // ---- instruction memory write ports ----
@@ -29,8 +43,9 @@ module dma_controller #(
     output reg  [15:0]          instr_wdata,
 
     // ---- global-memory payload (header data_size bit 15): one byte per pulse,
-    //      at mem_waddr / mem_wdata, instead of mem_we ----
+    //      at g_addr / mem_wdata, instead of mem_we ----
     output reg                  g_we,
+    output wire [22:0]          g_addr,
 
     // ---- launch config: gridDim from the header (see S_HEADER_INSTR_H) ----
     output reg  [7:0]           grid_dim,
@@ -47,16 +62,24 @@ module dma_controller #(
                S_HEADER_DATA_H  = 3'd3,
                S_LOAD_INSTR     = 3'd4,
                S_LOAD_DATA      = 3'd5,
-               S_RUN            = 3'd6;
+               S_RUN            = 3'd6,
+               S_LOAD_ADDR      = 3'd7;   // load frame: the 3 address bytes
 
     reg [2:0]            state;
-    reg [ADDR_BITS-1:0]  wptr;          // the memory write pointer
+    reg [ADDR_BITS-1:0]  wptr;          // instruction words received
+    reg [23:0]           ptr;           // where the next payload byte goes
+    reg [13:0]           left;          // payload bytes still to come
+    reg [1:0]            addr_n;        // load frame: address bytes received
+    reg [22:0]           waddr_r;       // address of the byte being written
+    assign mem_waddr = waddr_r[ADDR_BITS-1:0];
+    assign g_addr    = waddr_r;
     reg                  gpu_done_d;    // for rising-edge detection of gpu_done
     
     reg [15:0]           instr_size;    // How many 16-bit instruction WORDS
     reg [15:0]           data_size;     // How many bytes of data (bit 15: to global memory,
                                         //  bit 14: cluster launch)
     assign cluster = data_size[14];
+    wire                 load_only = (instr_size[8:0] == 9'd511);
     
     reg [15:0]           instr_wdata_reg; // Holds the first half of a 16-bit instruction
     reg                  byte_toggle;     // 0 = low byte, 1 = high byte
@@ -119,13 +142,27 @@ module dma_controller #(
                     if (rx_valid) begin
                         data_size[15:8] <= rx_byte;
                         wptr <= '0;
+                        ptr  <= 24'd0;
+                        left <= {rx_byte[5:0], data_size[7:0]};
+                        addr_n <= 2'd0;
                         instr_waddr <= 8'd0;
                         byte_toggle <= 1'b0;
-                        if (instr_size == 0) begin
+                        if (load_only) begin
+                            state <= S_LOAD_ADDR;
+                        end else if (instr_size == 0) begin
                             state <= S_LOAD_DATA;
                         end else begin
                             state <= S_LOAD_INSTR;
                         end
+                    end
+                end
+
+                S_LOAD_ADDR: begin
+                    loading <= 1'b1;
+                    if (rx_valid) begin
+                        ptr    <= {rx_byte, ptr[23:8]};
+                        addr_n <= addr_n + 2'd1;
+                        if (addr_n == 2'd2) state <= (left == 0) ? S_HEADER_INSTR_L : S_LOAD_DATA;
                     end
                 end
 
@@ -180,17 +217,20 @@ module dma_controller #(
                         // the cores' data memories
                         mem_we    <= !data_size[15];
                         g_we      <= data_size[15];
-                        mem_waddr <= wptr;
+                        waddr_r   <= ptr[22:0];
                         mem_wdata <= rx_byte;
+                        ptr       <= ptr + 24'd1;
+                        left      <= left - 14'd1;
 
-                        if (wptr == data_size[ADDR_BITS-1:0] - 1) begin
+                        if (left == 14'd1) begin
                             // Last byte of the payload just landed.
-                            wptr      <= '0;        // rewind for the next frame
-                            gpu_start <= 1'b1;       // wake the GPU
-                            loading   <= 1'b0;       // release the write port
-                            state     <= S_RUN;
-                        end else begin
-                            wptr <= wptr + 1'b1;
+                            if (load_only)
+                                state     <= S_HEADER_INSTR_L;   // on to the next frame
+                            else begin
+                                gpu_start <= 1'b1;       // wake the GPU
+                                loading   <= 1'b0;       // release the write port
+                                state     <= S_RUN;
+                            end
                         end
                     end
                 end

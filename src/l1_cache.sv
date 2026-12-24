@@ -5,8 +5,8 @@
 // Per-core L1 data cache for global (SDRAM) memory.
 //
 // 256 bytes: 16 direct-mapped lines of 16 bytes (one SDRAM burst of 4 words).
-// Global addresses are 16-bit byte addresses: tag [15:8], index [7:4],
-// offset [3:0]. Threads reach it through LDG / STG, 16-bit halfwords.
+// Global addresses are 23-bit byte addresses (8 MB): tag [22:8], index
+// [7:4], offset [3:0]. Threads reach it through LDG / STG, 16-bit halfwords.
 //
 //   LDG hit  : data back in 2 cycles
 //   LDG miss : one 4-word burst from SDRAM fills the line, then the halfword
@@ -27,13 +27,13 @@ module l1_cache (
 
     // loads (from the LSU read arbiter)
     input  wire        rd_req,
-    input  wire [15:0] rd_addr,
+    input  wire [22:0] rd_addr,
     output reg         rd_ack,
     output reg  [15:0] rd_data,
 
     // stores (from the LSU write arbiter)
     input  wire        wr_req,
-    input  wire [15:0] wr_addr,
+    input  wire [22:0] wr_addr,
     input  wire [15:0] wr_data,
     output wire        wr_ack,          // taken by the write buffer (same cycle)
 
@@ -54,7 +54,7 @@ module l1_cache (
     output wire        idle
 );
     reg [127:0] data  [0:15];
-    reg [7:0]   tag   [0:15];
+    reg [14:0]  tag   [0:15];
     reg [15:0]  valid;
 
     localparam S_IDLE = 3'd0, S_HIT = 3'd1, S_FILL = 3'd2, S_WRITE = 3'd3;
@@ -62,7 +62,7 @@ module l1_cache (
 
     // one-entry posted write buffer
     reg        wb_full;
-    reg [15:0] wb_addr;
+    reg [22:0] wb_addr;
     reg [15:0] wb_data;
     // Not during a fill: a store to the line being filled would be lost
     // when the (older) SDRAM data lands on top of it.
@@ -70,10 +70,10 @@ module l1_cache (
     assign idle   = (state == S_IDLE) && !wb_full;
 
     reg [1:0]  beat;
-    reg [15:0] cur;                     // address of the load being served
+    reg [22:0] cur;                     // address of the load being served
 
     wire [3:0] ri = rd_addr[7:4];
-    wire       rd_hit = valid[ri] && tag[ri] == rd_addr[15:8];
+    wire       rd_hit = valid[ri] && tag[ri] == rd_addr[22:8];
 
     function [15:0] half_of(input [127:0] line, input [3:0] off);
         half_of = line[off[3:1]*16 +: 16];
@@ -97,7 +97,7 @@ module l1_cache (
                 wb_full <= 1'b1;
                 wb_addr <= wr_addr;
                 wb_data <= wr_data;
-                if (valid[wr_addr[7:4]] && tag[wr_addr[7:4]] == wr_addr[15:8])
+                if (valid[wr_addr[7:4]] && tag[wr_addr[7:4]] == wr_addr[22:8])
                     data[wr_addr[7:4]][wr_addr[3:1]*16 +: 16] <= wr_data;
             end
 
@@ -107,7 +107,7 @@ module l1_cache (
                         // drain the store first (loads must see it)
                         m_req   <= 1'b1;
                         m_we    <= 1'b1;
-                        m_addr  <= {7'd0, wb_addr[15:2]};
+                        m_addr  <= wb_addr[22:2];
                         m_wdata <= {wb_data, wb_data};
                         m_wbe   <= wb_addr[1] ? 4'b1100 : 4'b0011;
                         state   <= S_WRITE;
@@ -120,7 +120,7 @@ module l1_cache (
                             misses <= misses + 16'd1;
                             m_req  <= 1'b1;
                             m_we   <= 1'b0;
-                            m_addr <= {7'd0, rd_addr[15:4], 2'b00};
+                            m_addr <= {rd_addr[22:4], 2'b00};
                             beat   <= 2'd0;
                             state  <= S_FILL;
                         end
@@ -138,7 +138,7 @@ module l1_cache (
                         beat <= beat + 2'd1;
                     end
                     if (m_done) begin
-                        tag[cur[7:4]]   <= cur[15:8];
+                        tag[cur[7:4]]   <= cur[22:8];
                         valid[cur[7:4]] <= 1'b1;
                         state <= S_HIT;          // serve it from the new line
                     end

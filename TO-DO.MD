@@ -74,8 +74,9 @@ fuzzer) runs anywhere with iverilog + cargo; torch is only needed to re-run
    someday: `mnist_cnn` is 179 of 256 kernel words, so the next layer or two
    will not fit. The DMA already re-arms on `gpu_done` and BRAM survives
    `gpu_reset`, so layer-at-a-time loading with activations persisting in memory
-   needs only a destination address in the DMA header (~5 lines in
-   `dma_controller.sv` + `send_kernel.py`). Each layer then gets all 256 words.
+   needs only a destination address in the DMA header. Load-only frames
+   (Dec 2026) have one, for both memories; what is left is splitting the kernel
+   in the compiler. Each layer then gets all 256 words.
 
 3. **`cin>1` convolution.** Legalize rejects it today, which caps CNNs at one
    input channel — the reason `mnist_cnn` is conv(1->2) and not something real.
@@ -87,7 +88,8 @@ fuzzer) runs anywhere with iverilog + cargo; torch is only needed to re-run
 5. **Streaming MAC.** One tap costs ~8 instructions. An instruction that walks
    the operand stream in hardware for n taps would get to ~2 cycles/tap — the
    single largest perf lever in the design, but it needs 1 and 2 first to be
-   worth it.
+   worth it. Done for Linear layers, without 1 and 2: `--stream` (Dec 2026).
+   Conv still costs ~8 instructions a tap.
 
 ## Gotchas that cost time
 
@@ -102,23 +104,32 @@ fuzzer) runs anywhere with iverilog + cargo; torch is only needed to re-run
 # Blackwell features (Nov 2026)
 
 Everything in docs/blackwell.md is simulated and self-checking (`make regress`,
-20 targets), and none of it has been on the board. In the order I'd do next:
+25 targets), and none of it has been on the board. In the order I'd do next:
 
 Done since (each its own commit): the design reads straight into yosys;
 feature switches + `oss_build/build_board.sh` with a board subset that places
 and routes; optional SDRAM/link ports (`src/gpu_link.cst`); the host CPU on
-block RAM; `graph_compiler --tc`; pipelined issue (RUN). Next:
+block RAM; `graph_compiler --tc`; pipelined issue (RUN); weight streaming
+(`SMV`, `graph_compiler --stream`), all 8 MB of global memory, 1 to 4 users
+per run, and a second board subset around them (Dec 2026). Next:
 
 1. **Flash the board subset and run it.** `PACK=1 bash oss_build/build_board.sh`
    (see docs/blackwell.md "Board fit" for its numbers and timing), then
    `make run-mlp2`-style runs with `MLC_FLAGS=--tc`. Nothing new has touched
-   hardware yet.
-2. **Timing margin.** Check the "Board fit" Fmax line; if a fresh build misses
-   54 MHz, the next long paths are in the cores (lane ALU -> writeback).
+   hardware yet. The streaming board is the other candidate, and the only one
+   that tests the SDRAM: `PACK=1 bash oss_build/build_board.sh stream`, then
+   `make run-users`.
+2. **SDRAM pin timing.** Inside the chip both boards make 54 MHz easily, but
+   nextpnr does not check the SDRAM's pins, and reads have only half a cycle
+   for the clock's way out (`~sys_clk`, through the fabric), the SDRAM's access
+   time and the data's way back. If the board reads wrong words where the
+   simulation is right, start here: drive `O_sdram_clk` from the system PLL's
+   unused `CLKOUTP`, whose phase can be set (`PSDA_SEL`).
 3. **Bigger tensor-core kernels.** --tc code is larger than FMAC code, so deep
-   models hit the 256-word ROM (fuzz rejects ~1 in 5). Fold the peeled first
-   MMA into the loop, and use the command-stream/overlay idea (below) to load
-   layers one at a time.
+   models hit the 256-word ROM (fuzz rejects ~1 in 4). Fold the peeled first
+   MMA into the loop, and use the command-stream/overlay idea (above) to load
+   layers one at a time. `--stream` avoids this: all its Linear layers together
+   are 5 words.
 4. **FP8/FP4 through the compiler.** The quantizer could emit e4m3/e2m1 codes
    for --tc; the hardware and reference model already support them.
 5. **Warp interleaving in RUN.** Issue from another ready warp instead of
@@ -134,3 +145,8 @@ Gotchas from this round:
   core to go idle (`make sim-drain` shows stores lost without it).
 - Kernels launched by the host CPU should keep data in global memory: the DMA
   owns the data-memory write port while it waits for a UART frame.
+- `x % N` with N not a power of two can become real dividers. In the split flow
+  (`Y71=`) the five in `mem_arb` (N = 5) took more LUTs than the chip has; the
+  one-pass flow happened to optimize them away. Compare and subtract instead.
+- yosys 0.72 dies in `fsm_extract` on this design (an internal assertion).
+  0.71 is fine.

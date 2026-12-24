@@ -145,9 +145,10 @@ A B200 has ~148 SMs and 192 GB of HBM3e. None of that scale fits on a $30 FPGA. 
 - **An on-chip host CPU.** An RV32I core running C firmware that loads, launches, and checks GPU kernels through the shared SDRAM. Grace, at this scale.
 - **A board-to-board link.** Two wires, remote global stores, and an all-reduce across two simulated boards. NVLink, at this scale.
 
-- **The compiler uses the tensor core.** `graph_compiler --tc` lowers every Linear to TMA + MMA + TLDQ: the trained MLP runs 32x faster, bit-identical.
+- **The compiler uses the tensor core.** `graph_compiler --tc` lowers every Linear to TMA + MMA + TLDQ: the trained MLP runs 34x faster, bit-identical.
+- **Weight streaming.** Not from Blackwell. Weights go straight from the SDRAM into 32 multipliers, and up to four users share every read. The trained MLP classifies four digits in 1,772 cycles, where one tensor core takes 25,648. `graph_compiler --stream`; [how it works](docs/blackwell.md#weight-streaming).
 
-All of it is simulated and self-checking (`make regress`). It does not all fit on the chip at once: `oss_build/build_board.sh` builds a board subset (2 cores x 4 lanes with the tensor core, TMA, shared memory and clusters) that places and routes at 78% of the LUTs; timing and details in [board fit](docs/blackwell.md#board-fit). None of it has run on hardware yet.
+All of it is simulated and self-checking (`make regress`). It does not all fit on the chip at once, so `oss_build/build_board.sh` builds one of two subsets: the tensor core, TMA, shared memory and clusters on 2 cores x 4 lanes, or global memory and weight streaming on 2 cores x 2 lanes. Both place, route and make timing: 74% and 68% of the LUTs, 108 and 113 MHz where the design needs 54 ([board fit](docs/blackwell.md#board-fit)). None of it has run on hardware yet.
 
 ## Instruction set
 
@@ -182,10 +183,12 @@ The Blackwell features added more, all in fields their host instructions left un
 | `GDIM` / `CRANK rd` | `MOV`, `rs` = 5 / 6 | gridDim / rank in a cluster pair |
 | `LDS` / `STS` | `LDR` bit 5 / `STR` rd = 1 | shared-memory halfword |
 | `LDG` / `STG` | `LDR` bit 4 / `STR` rd = 2 | global-memory halfword, through the L1 |
+| `GPAGE rs` | `ADDB` rd = 001 | which 64 KB page of global memory this lane's `LDG`, `STG` and `TMAG` use |
 | `BAR` / `CBAR` | `RET` bit 1 / bit 3 | block barrier / cluster barrier |
 | `MMA` / `MMA2` / `TCFG` | `MACL` rd = 1 / 3 / 2 | tensor-core MMA / 2-SM MMA / kind + readout shift |
 | `TLD` / `TLDQ` | `MAC` rs = 1 / 2 | TMEM row to a register / requantized to 0..255 |
 | `TMA` / `TMAG` / `TMAWAIT` | `ADDB` rd = 010 / 011, `RET` bit 2 | bulk copy to shared memory, from data / global memory; wait |
+| `SMV` / `SWAIT` | `MACL` rd = 4, `RET` bit 4 | run whole layers with their weights streamed from global memory; wait |
 
 `WBASE` is `ADDB` with bit 11 set, and `SYNC` is `RET` with bit 0 set. The decoder splits them, so the ISA grew without spending a new opcode. Upstream tiny-gpu had 11 instructions. The MAC and FC ops, the shifts, the base pointers, and `SYNC` are what let a dot product and a divergent `if` fit in a program this small.
 
@@ -233,11 +236,11 @@ make sim-raycast        # two raycaster frames, every column against the referen
 
 Each one is the smallest proof that one piece of the machine works: divergence, warp ids, the MAC path, the compiler.
 
-The Blackwell features each have their own target too (`sim-grid`, `sim-smem`, `sim-mma-all`, `sim-tma`, `sim-sdram`, `sim-global`, `sim-cluster`, `sim-cpi`, `sim-drain`, `sim-host`, `sim-link`; see [docs/blackwell.md](docs/blackwell.md)). Two targets run everything:
+The Blackwell features each have their own target too (`sim-grid`, `sim-smem`, `sim-mma-all`, `sim-tma`, `sim-sdram`, `sim-global`, `sim-cluster`, `sim-cpi`, `sim-drain`, `sim-host`, `sim-link`, `sim-l1`, `sim-wide`, `sim-stream`, `sim-users`; see [docs/blackwell.md](docs/blackwell.md)). Two targets run everything:
 
 ```bash
 make regress        # every fast self-checking testbench, a few minutes
-make regress-full   # plus the slow end-to-end sims and a 20-model fuzz
+make regress-full   # plus the slow end-to-end sims and a 40-model fuzz
 ```
 
 ## Build and flash
@@ -296,7 +299,7 @@ src/        gpu, core, scheduler, dispatcher, decoder, registers, alu, pc,
             main_memory, program_memory, dma_controller, data_pipeline,
             uart_rx, uart_tx, hdmi, gowin_pll, top
             + shared_memory, tensor_core, copy_engine, l1_cache, mem_arb,
-            sdram_ctrl, host_cpu, board_link   (docs/blackwell.md)
+            sdram_ctrl, stream_engine, host_cpu, board_link   (docs/blackwell.md)
 software/   Rust crate. Assembler in src/main.rs, J++ in src/bin/jpp.rs.
             Kernels (*.jpp, *.asm). UART host scripts. MNIST weights.
 test/       Self-checking testbenches. sdram_model.sv checks the SDRAM protocol.

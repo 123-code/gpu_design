@@ -7,8 +7,10 @@
 // An NVL72 rack is 72 Blackwell GPUs whose NVLink ports let any GPU store
 // straight into another GPU's memory. Here two Tang Nano 20K boards are
 // joined by a pair of wires (link_tx -> the other board's link_rx), and a
-// GPU global store whose address has bit 15 set goes over the link and
-// lands in the OTHER board's SDRAM, at the same address with bit 15 clear.
+// GPU global store to page 0 whose address has bit 15 set goes over the
+// link and lands in the OTHER board's SDRAM, at the same address with bit 15
+// clear. (So the upper half of page 0 is a window onto the peer; pages 1..127
+// are all local.)
 //
 // Remote stores are posted: the store is queued here (8-entry FIFO) and the
 // thread moves on. Each one travels as a 5-byte packet
@@ -164,7 +166,7 @@ endmodule
 
 // ----------------------------------------------------------------------------
 // Sits between a core's global-memory port and the SDRAM arbiter. Requests
-// whose byte address has bit 15 set (word address bit 13) are REMOTE: a
+// to byte addresses 0x8000..0xFFFF (word address bits 20:13 = 1) are REMOTE: a
 // store goes to the board link (acknowledged once queued, so it stays
 // posted), a load completes at once with zeros. Everything else passes
 // straight through to the SDRAM.
@@ -198,7 +200,7 @@ module link_router (
     reg [1:0] state;
     reg [1:0] beat;
     reg       was_we;
-    wire remote = c_addr[13];
+    wire remote = (c_addr[20:13] == 8'd1);
 
     assign a_req  = c_req && !remote && state == S_IDLE;
     assign l_req  = c_req && remote && c_we && state == S_IDLE;

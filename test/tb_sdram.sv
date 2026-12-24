@@ -26,6 +26,7 @@ module tb;
         .clk(clk), .reset(reset),
         .req(req), .we(we), .addr(addr), .wdata(wdata), .wbe(wbe),
         .ack(ack), .rvalid(rvalid), .rdata(rdata), .done(done), .init_done(init_done),
+        .s_req(1'b0), .s_addr(21'd0), .s_take(), .s_valid(),
         .sdram_cke(cke), .sdram_cs_n(cs_n), .sdram_ras_n(ras_n), .sdram_cas_n(cas_n),
         .sdram_we_n(we_n), .sdram_ba(ba), .sdram_addr(a), .sdram_dqm(dqm), .sdram_dq(dq)
     );

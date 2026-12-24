@@ -33,6 +33,9 @@ module scheduler #(
     // Copy engine: TMA while a copy runs, or TMAWAIT, parks the same way
     input wire decoded_tma_op,
     input wire tma_busy,
+    // Weight-streaming engine: SMV while a command runs, or SWAIT, likewise
+    input wire decoded_sm_op,
+    input wire sm_busy,
     input wire decoded_pc_mux,
     input wire [7:0] decoded_immediate,
     input wire [THREADS_PER_BLOCK-1:0] branch_votes,
@@ -89,6 +92,7 @@ module scheduler #(
     reg [1:0] warp_status [WARPS_PER_CORE-1:0];
     reg [WARPS_PER_CORE-1:0] tc_parked;   // waiting for the tensor core
     reg [WARPS_PER_CORE-1:0] tma_parked;  // waiting for the copy engine
+    reg [WARPS_PER_CORE-1:0] sm_parked;   // waiting for the streaming engine
     reg bar_cluster;                       // the pending barrier is a CBAR
 
     // Every live warp is parked at the barrier (computed from the statuses)
@@ -153,15 +157,15 @@ module scheduler #(
     assign fetch_addr = fetch_r;
 
     // DECODE routing from the raw word: loads/stores need REQUEST (the LSU
-    // starts there) and WAIT; tensor-core and copy-engine instructions need
-    // REQUEST for the busy-unit check. Everything else goes straight to
+    // starts there) and WAIT; tensor-core, copy-engine and streaming-engine
+    // instructions need REQUEST for the busy-unit check. Everything else goes straight to
     // EXECUTE (its operands were read in DECODE).
     wire [3:0] op = instruction[15:12];
     wire needs_request = (op == 4'b0100) || (op == 4'b1011)                // LDR*, STR*
-                      || (op == 4'b0110 && instruction[11:9] != 3'd0)      // MMA, TCFG, MMA2
+                      || (op == 4'b0110 && instruction[11:9] != 3'd0)      // MMA, TCFG, MMA2, SMV
                       || (op == 4'b0111 && instruction[8:6] != 3'd0)       // TLD, TLDQ
                       || (op == 4'b1001 && instruction[10])                // TMA, TMAG
-                      || (op == 4'b1111 && instruction[2]);                // TMAWAIT
+                      || (op == 4'b1111 && (instruction[2] || instruction[4])); // TMAWAIT, SWAIT
 
     // ------------------------------------------------------------------
     // RUN: pipelined issue for "fast" instructions (ALU, MOV family, CMP,
@@ -222,6 +226,7 @@ module scheduler #(
             w_fast <= 1'b0;
             tc_parked <= '0;
             tma_parked <= '0;
+            sm_parked <= '0;
             bar_cluster <= 1'b0;
             for (integer w = 0; w < WARPS_PER_CORE; w = w + 1) begin
                 warp_pc[w] <= 0;
@@ -261,10 +266,12 @@ module scheduler #(
                 // Wake up if it was waiting and LSU is done (and, if it is
                 // parked on the tensor core, the unit is idle)
                 if (warp_status[w] == WARP_WAITING && !warp_is_waiting[w]
-                        && !(tc_parked[w] && tc_busy) && !(tma_parked[w] && tma_busy)) begin
+                        && !(tc_parked[w] && tc_busy) && !(tma_parked[w] && tma_busy)
+                        && !(sm_parked[w] && sm_busy)) begin
                     warp_status[w] <= WARP_READY;
                     tc_parked[w]   <= 1'b0;
                     tma_parked[w]  <= 1'b0;
+                    sm_parked[w]   <= 1'b0;
                 end
             end
 
@@ -342,6 +349,11 @@ module scheduler #(
                     // the copy to land. Park; re-execute when it is idle.
                     warp_status[current_warp] <= WARP_WAITING;
                     tma_parked[current_warp]  <= 1'b1;
+                    core_state <= SELECT_WARP;
+                end else if (decoded_sm_op && sm_busy) begin
+                    // Streaming engine: this core's last command still runs.
+                    warp_status[current_warp] <= WARP_WAITING;
+                    sm_parked[current_warp]   <= 1'b1;
                     core_state <= SELECT_WARP;
                 end else
                     core_state <= decoded_mem_op ? WAIT : EXECUTE;

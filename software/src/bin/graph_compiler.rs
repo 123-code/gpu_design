@@ -11,7 +11,7 @@
 // silently predicted nonsense. Here the planner assigns every address and the
 // code generator asks the planner for them, so they cannot disagree.
 //
-// Usage: cargo run --bin graph_compiler -- [models/foo.json] [--tc]
+// Usage: cargo run --bin graph_compiler -- [models/foo.json] [--tc | --stream]
 //
 //   --tc  lower every Linear onto the tensor core (MMA kind u8: int8 weights x
 //         uint8 activations) instead of FMAC loops: TMA stages a 4x4 weight
@@ -19,6 +19,19 @@
 //         TLDQ does the requantize + ReLU on the way out (same math as FOUT,
 //         so eval() is unchanged and the output must match bit for bit).
 //         Needs a 1-warp launch (as fc_mac already does).
+//
+//   --stream  leave the Linear weights in global memory and let the streaming
+//         engine (SMV, src/stream_engine.sv) run them from there: int4 where a
+//         layer's weights all fit in -8..7, int8 otherwise. The 8 KB data
+//         memory then holds activations only. Also writes
+//         build/NAME.weights.hex, which the host loads at global address
+//         WEIGHTS_AT before the launch (send_kernel.py --load).
+//
+// Several users. If the input tensor holds 2, 3 or 4 times as many values as
+// its shape says, they are that many separate inputs, back to back. Every
+// weight is then read once and used for all of them: --tc multiplies a weight
+// tile by one column of activations per user, --stream feeds each word off the
+// SDRAM to all users at once. The reply is one frame per user, in order.
 
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -28,6 +41,32 @@ use std::fs;
 const ROM_WORDS: usize = 256; // program_memory.sv DEPTH (branch targets are 8-bit)
 const MMIO_TX: usize = 63;    // lsu.sv: a STR to this address is the UART, not memory
 const IMM_MAX: usize = 63;    // ADDI / MOV immediates are 6-bit unsigned
+const MAX_USERS: usize = 4;   // tensor-core columns; stream_engine.sv USERS
+const STREAM_IN: usize = 2048;  // stream_engine.sv: inputs per command
+const STREAM_OUT: usize = 512;  // ... and outputs (longer layers are split)
+const GLOBAL_BYTES: usize = 1 << 23;
+/// Where the host loads the weights of a --stream build: page 1 of global
+/// memory, which leaves page 0 to kernels that never set a page (GPAGE).
+const WEIGHTS_AT: usize = 1 << 16;
+/// Shared-memory halfword that keeps the user number while the layers that run
+/// once per user have every register.
+const USER_AT: usize = 32;
+
+/// What runs the Linear layers.
+#[derive(Clone, Copy, PartialEq)]
+enum Mode { Fmac, Tc, Stream }
+
+/// Several users' vectors in one buffer are interleaved 4 values at a time:
+/// values 0..3 of user 0, of user 1, ..., then 4..7 of user 0. One TMA then
+/// stages a whole tensor-core operand, and the streaming engine writes its
+/// outputs this way. With one user it is a plain vector.
+fn slot(users: usize, u: usize, i: usize) -> usize {
+    i / 4 * 4 * users + 4 * u + i % 4
+}
+/// Bytes such a buffer takes for `n` values per user.
+fn slots(users: usize, n: usize) -> usize {
+    (n + 3) / 4 * 4 * users
+}
 
 // ---- graph IR (what the frontend writes) --------------------------------
 
@@ -95,6 +134,9 @@ impl Layer {
             Kind::Pool { c, h, w, k } => c * (h / k) * (w / k),
         }
     }
+    fn is_dense(&self) -> bool {
+        matches!(self.kind, Kind::Dense { .. })
+    }
     fn weights(&self) -> &[i32] {
         match &self.kind {
             Kind::Dense { weights, .. } | Kind::Conv { weights, .. } => weights,
@@ -106,8 +148,22 @@ impl Layer {
 struct Model {
     model_name: String,
     memory_budget_bytes: usize,
+    /// One input vector per user, back to back.
     input: Vec<u8>,
+    users: usize,
     layers: Vec<Layer>,
+}
+
+impl Model {
+    fn in_len(&self) -> usize {
+        self.input.len() / self.users
+    }
+    /// With several users, how many layers (the Conv / MaxPool ones, always
+    /// first) keep the users apart and have to run once for each.
+    fn per_user(&self) -> usize {
+        if self.users == 1 { return 0; }
+        self.layers.iter().position(Layer::is_dense).unwrap_or(self.layers.len())
+    }
 }
 
 /// Legalize + fuse. The graph must be a chain ending in Argmax, over
@@ -130,8 +186,11 @@ fn lower(g: Graph) -> Result<Model, String> {
         .ok_or_else(|| format!("graph input {} has no data", x0))?
         .iter().map(|&v| u8::try_from(v).map_err(|_| format!("input {}: value {} is not u8", x0, v)))
         .collect::<Result<_, _>>()?;
-    if x0t.shape.iter().product::<usize>() != input.len() {
-        return Err(format!("input {}: shape {:?} does not match {} data bytes", x0, x0t.shape, input.len()));
+    let one: usize = x0t.shape.iter().product();
+    let users = if one > 0 { input.len() / one } else { 0 };
+    if !(1..=MAX_USERS).contains(&users) || users * one != input.len() {
+        return Err(format!("input {}: {} data bytes are not 1 to {} inputs of shape {:?}",
+                           x0, input.len(), MAX_USERS, x0t.shape));
     }
 
     let mut layers = Vec::new();
@@ -229,7 +288,7 @@ fn lower(g: Graph) -> Result<Model, String> {
                 if layers.is_empty() {
                     return Err("Argmax with no layer before it".into());
                 }
-                return Ok(Model { model_name: g.model_name, memory_budget_bytes: g.memory_budget_bytes, input, layers });
+                return Ok(Model { model_name: g.model_name, memory_budget_bytes: g.memory_budget_bytes, input, users, layers });
             }
             _ => return Err(format!("Relu {} does not follow a Linear or Conv2d", n.output)),
         }
@@ -239,46 +298,104 @@ fn lower(g: Graph) -> Result<Model, String> {
 
 /// Where every tensor lives, and the bytes the host must load.
 struct Plan {
-    /// x[0] = input, x[i+1] = layer i's output buffer.
-    x: Vec<usize>,
-    /// w[i] = layer i's weight block (unused for weightless layers).
+    /// xin[i] = where layer i reads its input; one more entry for the epilogue.
+    xin: Vec<usize>,
+    /// xout[i] = layer i's output buffer. Usually xin[i + 1]; not where the
+    /// users come together (Model::per_user), which takes a copy.
+    xout: Vec<usize>,
+    /// w[i] = layer i's weight block (unused for weightless layers). With
+    /// --stream a Linear's is a global address.
     w: Vec<usize>,
     /// Bytes to DMA to address 0. Covers the input and all weights; the
     /// activation buffers live past the end and are written by the GPU.
     image: Vec<u8>,
+    /// The buffers the GPU's threads write, as (name, start, end).
+    written: Vec<(String, usize, usize)>,
     total: usize,
+    /// --stream: the first descriptor of the chain, the number of them, and
+    /// the bytes the host loads at WEIGHTS_AT.
+    desc: usize,
+    n_desc: usize,
+    global: Vec<u8>,
 }
 
 /// Bytes a layer's output buffer occupies. A tensor-core Linear writes whole
 /// 4-neuron groups, and every lane stores (lanes past the 4-row tile store 0
 /// a few bytes on), so it gets the rounded-up size plus 8 bytes of slack.
-fn buf_len(l: &Layer, tc: bool) -> usize {
+/// (Those zeros land on the next user's or next group's values, which are
+/// stored after them.)
+fn buf_len(l: &Layer, mode: Mode, users: usize) -> usize {
     match &l.kind {
-        Kind::Dense { out_f, .. } if tc => 4 * ((out_f + 3) / 4) + 8,
+        Kind::Dense { out_f, .. } if mode == Mode::Tc => slots(users, *out_f) + 8,
+        Kind::Dense { out_f, .. } if mode == Mode::Stream => slots(users, *out_f),
         _ => l.out_len(),
     }
 }
 
-/// Zero bytes after layer i's output that a tensor-core Linear reading it
-/// will touch: it fetches activations 4 at a time, so an input whose length
-/// is not a multiple of 4 is over-read by up to 3 bytes. Those bytes meet
-/// zero weights, so their value never matters on hardware, but they must be
-/// defined (in simulation X * 0 is X). A tensor-core Linear's own output is
-/// already written in whole groups of 4, so only other producers need it.
-fn tc_pad(m: &Model, i: usize, tc: bool) -> usize {
-    let feeds_tc = tc && matches!(m.layers.get(i + 1).map(|l| &l.kind), Some(Kind::Dense { .. }));
-    let is_tc_dense = tc && matches!(m.layers[i].kind, Kind::Dense { .. });
-    if feeds_tc && !is_tc_dense { (4 - m.layers[i].out_len() % 4) % 4 } else { 0 }
+/// Zero bytes after layer i's output that whatever reads it will touch: a
+/// tensor-core Linear fetches activations 4 at a time, and so does the copy
+/// that interleaves the users, so an output whose length is not a multiple of
+/// 4 is over-read by up to 3 bytes. Those bytes meet zero weights, so their
+/// value never matters on hardware, but they must be defined (in simulation
+/// X * 0 is X). A tensor-core Linear's own output is already written in whole
+/// groups of 4, so only other producers need it. (The streaming engine ignores
+/// what lies past n_in by itself.)
+fn pad(m: &Model, i: usize, mode: Mode) -> usize {
+    let dense = |i: usize| m.layers.get(i).is_some_and(Layer::is_dense);
+    let read_by_4 = (mode == Mode::Tc && dense(i + 1)) || i + 1 == m.per_user();
+    let written_by_4 = mode == Mode::Tc && dense(i);
+    if read_by_4 && !written_by_4 { (4 - m.layers[i].out_len() % 4) % 4 } else { 0 }
 }
 
-fn plan(m: &Model, tc: bool) -> Result<Plan, String> {
+/// One Linear for the streaming engine: its weights in the order the SDRAM
+/// stream delivers them (16-byte bursts; burst t * n_out + o holds output o's
+/// weights for input tile t, 32 int4 or 16 int8), appended to `global`, and
+/// its descriptors. A layer with more than STREAM_OUT outputs takes several.
+/// `x_stride` 0 = interleaved users.
+fn stream_layer(l: &Layer, users: usize, x: usize, x_stride: usize, y: usize,
+                global: &mut Vec<u8>, descs: &mut Vec<[u8; 16]>) {
+    let Kind::Dense { in_f, out_f, shift, weights } = &l.kind else { unreachable!() };
+    let int8 = weights.iter().any(|v| !(-8..=7).contains(v));
+    let per = if int8 { 16 } else { 32 };
+    for lo in (0..*out_f).step_by(STREAM_OUT) {
+        let outs = lo..(lo + STREAM_OUT).min(*out_f);
+        let mut d = [0u8; 16];
+        d[0..3].copy_from_slice(&(WEIGHTS_AT + global.len()).to_le_bytes()[..3]);
+        d[3] = (users - 1) as u8 | (int8 as u8) << 2;           // u8 in, clamp to 0..255
+        d[4..6].copy_from_slice(&(*in_f as u16).to_le_bytes());
+        d[6..8].copy_from_slice(&(outs.len() as u16).to_le_bytes());
+        d[8..10].copy_from_slice(&(x as u16).to_le_bytes());
+        d[10..12].copy_from_slice(&((y + slot(users, 0, lo)) as u16).to_le_bytes());
+        d[12..14].copy_from_slice(&(x_stride as u16).to_le_bytes());
+        d[14] = 8 + *shift as u8;                               // same as FOUT
+        descs.push(d);
+        for t in (0..*in_f).step_by(per) {
+            for o in outs.clone() {
+                let w = |k: usize| if t + k < *in_f { weights[o * in_f + t + k] } else { 0 };
+                for b in 0..16 {
+                    global.push(if int8 { w(b) as u8 } else { (w(2 * b) & 15 | (w(2 * b + 1) & 15) << 4) as u8 });
+                }
+            }
+        }
+    }
+}
+
+fn plan(m: &Model, mode: Mode) -> Result<Plan, String> {
+    let (n, users, k) = (m.layers.len(), m.users, m.per_user());
     let mut image: Vec<u8> = Vec::new();
-    let mut x = vec![0usize];
     let mut w = Vec::new();
 
     // Everything the host has to supply goes first, contiguously from address 0,
     // because the DMA writes the payload sequentially starting there.
-    image.extend_from_slice(&m.input);
+    if mode == Mode::Tc && users > 1 && k == 0 {
+        // read straight off the image by the tensor core: interleave it here
+        image.resize(slots(users, m.in_len()), 0);
+        for (j, &v) in m.input.iter().enumerate() {
+            image[slot(users, j / m.in_len(), j % m.in_len())] = v;
+        }
+    } else {
+        image.extend_from_slice(&m.input);
+    }
     for l in &m.layers {
         w.push(image.len());
         let want = match &l.kind {
@@ -297,7 +414,7 @@ fn plan(m: &Model, tc: bool) -> Result<Plan, String> {
         match &l.kind {
             // tensor core: 4x4 tiles in (neuron block, input block) order, each
             // tile 4 rows of 4 consecutive inputs, zero-padded at the edges
-            Kind::Dense { in_f, out_f, weights, .. } if tc => {
+            Kind::Dense { in_f, out_f, weights, .. } if mode == Mode::Tc => {
                 let (mb, kb) = ((out_f + 3) / 4, (in_f + 3) / 4);
                 for b in 0..mb {
                     for c in 0..kb {
@@ -311,42 +428,85 @@ fn plan(m: &Model, tc: bool) -> Result<Plan, String> {
                     }
                 }
             }
+            Kind::Dense { in_f, .. } if mode == Mode::Stream => {
+                if *in_f > STREAM_IN {
+                    return Err(format!("layer {}: {} inputs, a streaming command takes at most {}", l.name, in_f, STREAM_IN));
+                }
+            }
             _ => image.extend(l.weights().iter().map(|&v| v as i8 as u8)),
         }
     }
+    // --stream: one chain of descriptors for all the Linear layers
+    let desc = image.len();
+    let n_desc = if mode != Mode::Stream { 0 } else {
+        m.layers.iter().map(|l| if l.is_dense() { l.out_len().div_ceil(STREAM_OUT) } else { 0 }).sum()
+    };
+    image.resize(desc + 16 * n_desc, 0);
 
     // Activation buffers: written by the GPU, never loaded, so they sit after
     // the image and cost nothing on the wire.
     let mut cursor = image.len();
-    for (i, l) in m.layers.iter().enumerate() {
-        let len = buf_len(l, tc) + tc_pad(m, i, tc);
+    let mut written = Vec::new();
+    let mut alloc = |name: String, len: usize| {
         // a store to MMIO_TX is the UART, not memory: never place a GPU-written buffer over it
         if (cursor..cursor + len).contains(&MMIO_TX) {
             cursor = MMIO_TX + 1;
         }
-        x.push(cursor);
+        let at = cursor;
         cursor += len;
+        written.push((name, at, cursor));
+        at
+    };
+    // Layers that run once per user find that user's input, and leave their
+    // result, in the same place every time; copies on either side sort it out.
+    let mut xin = vec![if k > 0 { alloc("one user's input".into(), m.in_len()) } else { 0 }];
+    let mut xout = Vec::new();
+    for (i, l) in m.layers.iter().enumerate() {
+        let at = alloc(format!("layer {} output", l.name), buf_len(l, mode, users) + pad(m, i, mode));
+        xout.push(at);
+        xin.push(if i + 1 == k { alloc("all users' features".into(), slots(users, l.out_len())) } else { at });
     }
 
-    Ok(Plan { x, w, image, total: cursor })
+    let mut global = Vec::new();
+    if n_desc > 0 {
+        let mut descs = Vec::new();
+        for i in (0..n).filter(|&i| m.layers[i].is_dense()) {
+            w[i] = WEIGHTS_AT + global.len();
+            // the host's inputs are back to back, everything else is interleaved
+            let stride = if i == 0 && users > 1 { m.in_len() } else { 0 };
+            stream_layer(&m.layers[i], users, xin[i], stride, xout[i], &mut global, &mut descs);
+        }
+        for d in &mut descs[..n_desc - 1] {
+            d[3] |= 0x80;                       // the next descriptor follows
+        }
+        image[desc..].copy_from_slice(&descs.concat());
+        if WEIGHTS_AT + global.len() > GLOBAL_BYTES {
+            return Err(format!("out of global memory: {} bytes of weights from address {}", global.len(), WEIGHTS_AT));
+        }
+    }
+    Ok(Plan { xin, xout, w, image, written, total: cursor, desc, n_desc, global })
 }
 
 /// Reject anything the hardware would execute incorrectly, instead of emitting
 /// a program that silently computes the wrong thing.
-fn check(m: &Model, p: &Plan, tc: bool) -> Result<(), String> {
+fn check(m: &Model, p: &Plan, mode: Mode) -> Result<(), String> {
     if p.total > m.memory_budget_bytes {
         return Err(format!(
             "out of memory: model needs {} bytes, main_memory.sv holds {}",
             p.total, m.memory_budget_bytes
         ));
     }
-    for (i, l) in m.layers.iter().enumerate() {
+    if m.users > 1 && mode == Mode::Fmac && m.layers.iter().any(Layer::is_dense) {
+        return Err(format!("{} inputs: FMAC loops run a Linear for one user at a time, use --tc or --stream", m.users));
+    }
+    for (name, lo, hi) in &p.written {
         // A store to address 63 goes to the UART instead of memory, so no buffer the
         // GPU WRITES may contain it. (Read-only tensors are fine.)
-        let (lo, hi) = (p.x[i + 1], p.x[i + 1] + buf_len(l, tc) + tc_pad(m, i, tc));
-        if (lo..hi).contains(&MMIO_TX) {
-            return Err(format!("layer {} output spans address {} (the memory-mapped UART)", l.name, MMIO_TX));
+        if (*lo..*hi).contains(&MMIO_TX) {
+            return Err(format!("{} spans address {} (the memory-mapped UART)", name, MMIO_TX));
         }
+    }
+    for l in &m.layers {
         let (shift, taps) = match &l.kind {
             Kind::Dense { in_f, shift, .. } => (*shift, *in_f),
             Kind::Conv { w, k, shift, .. } => {
@@ -412,7 +572,7 @@ fn bump(asm: &mut Vec<String>, reg: usize, val: usize, scratch: usize) {
 //   R7 the requantized neuron output
 fn gen_dense(asm: &mut Vec<String>, i: usize, l: &Layer, p: &Plan) {
     let Kind::Dense { in_f, out_f, shift, .. } = l.kind else { unreachable!() };
-    let (xin, xout, wb) = (p.x[i], p.x[i + 1], p.w[i]);
+    let (xin, xout, wb) = (p.xin[i], p.xout[i], p.w[i]);
     let (outer, inner, done_in, end) = (
         format!("L{}_neuron", i), format!("L{}_tap", i),
         format!("L{}_fire", i), format!("L{}_end", i),
@@ -447,17 +607,18 @@ fn gen_dense(asm: &mut Vec<String>, i: usize, l: &Layer, p: &Plan) {
     asm.push(format!("{}:", end));
 }
 
-// Tensor-core Linear. Shared memory: A tile at 0 (16 B), B at 16, where only
-// word 0 (4 activations) is ever written; words 1..3 are zeroed once by the
-// prologue, so columns 1..3 of D stay 0 and column 0 is the 4 neurons.
+// Tensor-core Linear. Shared memory: A tile at 0 (16 B), B at 16, where word u
+// holds 4 activations of user u; the words past the last user are zeroed once
+// by the prologue. Column u of D is then user u's 4 neurons (and the columns
+// past the last user stay 0): one weight tile serves every user.
 // Register plan:
 //   R0 weight-tile pointer (walks the tiled block, never resets)
 //   R1 activation pointer (reset per neuron group)   R2 its end
 //   R3 output pointer (neuron group base)            R6 its end
 //   R4 = 0 / R5 = 16: shared addresses of A / B      R7 scratch
-fn gen_dense_tc(asm: &mut Vec<String>, i: usize, l: &Layer, p: &Plan) {
+fn gen_dense_tc(asm: &mut Vec<String>, i: usize, l: &Layer, p: &Plan, users: usize) {
     let Kind::Dense { in_f, out_f, shift, .. } = l.kind else { unreachable!() };
-    let (xin, xout, wb) = (p.x[i], p.x[i + 1], p.w[i]);
+    let (xin, xout, wb) = (p.xin[i], p.xout[i], p.w[i]);
     let (mb, kb) = ((out_f + 3) / 4, (in_f + 3) / 4);
     let lb = |s: &str| format!("L{}_{}", i, s);
 
@@ -468,9 +629,9 @@ fn gen_dense_tc(asm: &mut Vec<String>, i: usize, l: &Layer, p: &Plan) {
     asm.push("    MOV  R4, #0".into());
     asm.push("    MOV  R5, #16".into());
     asm.push(lit(0, wb));
-    asm.push(lit(2, xin + 4 * kb));
+    asm.push(lit(2, xin + 4 * kb * users));
     asm.push(lit(3, xout));
-    asm.push(lit(6, xout + 4 * mb));
+    asm.push(lit(6, xout + 4 * mb * users));
     asm.push(format!("{}:", lb("group")));
     asm.push("    CMP  R3, R6".into());
     asm.push(format!("    BRzp {}", lb("end")));
@@ -485,48 +646,121 @@ fn gen_dense_tc(asm: &mut Vec<String>, i: usize, l: &Layer, p: &Plan) {
         // a TMA issued right after an MMA waits (in hardware) until the MMA
         // has fetched its operands, so the copy overlaps the multiply safely
         asm.push("    TMA  R0, R4, #4".into());      // weight tile -> shared A
-        asm.push("    TMA  R1, R5, #1".into());      // 4 activations -> shared B col 0
+        asm.push(format!("    TMA  R1, R5, #{}", users)); // 4 activations per user -> shared B
         asm.push("    TMAWAIT".into());
         asm.push(format!("    MMA  R4, R5, #0, #{}", acc));
         asm.push("    ADDI R0, R0, #16".into());
-        asm.push("    ADDI R1, R1, #4".into());
+        asm.push(format!("    ADDI R1, R1, #{}", 4 * users));
         if acc == 1 {
             asm.push(format!("    BR   {}", lb("blk")));
         }
     }
     asm.push(format!("{}:", lb("out")));
-    asm.push("    TLDQ R7, #0".into());             // lane t: neuron group+t, requantized + ReLU
-    asm.push("    TID  R4".into());
-    asm.push("    ADD  R4, R4, R3".into());
-    asm.push("    STR  R7, [R4]".into());           // each lane stores its own neuron
+    for u in 0..users {
+        asm.push(format!("    TLDQ R7, #{}", u));   // lane t: user u's neuron group+t, requantized + ReLU
+        if u == 0 {
+            asm.push("    TID  R4".into());
+            asm.push("    ADD  R4, R4, R3".into());
+        } else {
+            asm.push("    ADDI R4, R4, #4".into());
+        }
+        asm.push("    STR  R7, [R4]".into());       // each lane stores its own neuron
+    }
     asm.push("    MOV  R4, #0".into());
-    asm.push("    ADDI R3, R3, #4".into());
+    asm.push(format!("    ADDI R3, R3, #{}", 4 * users));
     asm.push(format!("    BR   {}", lb("group")));
     asm.push(format!("{}:", lb("end")));
 }
 
-/// Zero shared-memory words 5..7 (bytes 20..31): B columns 1..3 of every
-/// tensor-core Linear, which are never written afterwards. Then zero the
-/// over-read padding after any input a tensor-core Linear reads (tc_pad).
-fn gen_tc_prologue(asm: &mut Vec<String>, m: &Model, p: &Plan) {
-    asm.push("// ---- tensor-core prologue: zero B columns 1..3 in shared memory ----".into());
+/// Zero the B columns of every tensor-core Linear that belong to no user
+/// (shared-memory words 4+users..7), which are never written afterwards.
+fn gen_tc_prologue(asm: &mut Vec<String>, users: usize) {
+    if users == 4 { return; }
+    asm.push(format!("// ---- tensor-core prologue: zero B columns {}..3 in shared memory ----", users));
     asm.push("    MOV  R7, #0".into());
-    asm.push("    MOV  R1, #20".into());
-    for _ in 0..6 {
+    asm.push(format!("    MOV  R1, #{}", 16 + 4 * users));
+    for _ in 0..2 * (4 - users) {
         asm.push("    STS  R7, [R1]".into());
         asm.push("    ADDI R1, R1, #2".into());
     }
-    for i in 0..m.layers.len() {
-        let pad = tc_pad(m, i, true);
+}
+
+/// Zero the padding after every output that needs it (see `pad`). R7 = 0
+/// already if the tensor-core prologue ran.
+fn gen_pads(asm: &mut Vec<String>, m: &Model, p: &Plan, mode: Mode, mut r7_zero: bool) {
+    for (i, l) in m.layers.iter().enumerate() {
+        let pad = pad(m, i, mode);
         if pad > 0 {
-            asm.push(format!("// zero {} byte(s) of padding after layer {}'s output", pad, m.layers[i].name));
-            asm.push(lit(1, p.x[i + 1] + m.layers[i].out_len()));
+            asm.push(format!("// zero {} byte(s) of padding after layer {}'s output", pad, l.name));
+            if !r7_zero { asm.push("    MOV  R7, #0".into()); r7_zero = true; }
+            asm.push(lit(1, p.xout[i] + l.out_len()));
             for b in 0..pad {
                 if b > 0 { asm.push("    ADDI R1, R1, #1".into()); }
                 asm.push("    STR  R7, [R1]".into());
             }
         }
     }
+}
+
+/// All the Linear layers of a --stream build: the descriptors in the image say
+/// everything, so this is one instruction and a wait.
+fn gen_stream(asm: &mut Vec<String>, p: &Plan) {
+    asm.push(format!("// ---- the Linear layers: {} chained command(s), weights streamed from global memory ----", p.n_desc));
+    asm.push(lit(0, p.desc));
+    asm.push("    SMV  R0".into());
+    asm.push("    SWAIT".into());
+}
+
+/// Conv and MaxPool layers with several users run once per user. This is the
+/// top of that loop: fetch the user's input from the image (they are back to
+/// back from address 0) to where the first layer reads it.
+fn gen_users_top(asm: &mut Vec<String>, m: &Model, p: &Plan) {
+    let n = m.in_len();
+    asm.push(format!("// ---- once per user ({}) up to the first Linear; the user number is in shared memory ----", m.users));
+    asm.push("    MOV  R0, #0".into());
+    asm.push("Luser:".into());
+    asm.push(format!("    MOV  R1, #{}", USER_AT));
+    asm.push("    STS  R0, [R1]".into());
+    asm.push(lit(2, n));
+    asm.push("    MUL  R2, R2, R0".into());
+    asm.push(lit(3, p.xin[0]));
+    asm.push(lit(4, p.xin[0] + n));
+    asm.push("Luser_in:".into());
+    asm.push("    LDR  R5, [R2]".into());
+    asm.push("    STR  R5, [R3]".into());
+    asm.push("    ADDI R2, R2, #1".into());
+    asm.push("    ADDI R3, R3, #1".into());
+    asm.push("    CMP  R3, R4".into());
+    asm.push("    BRn  Luser_in".into());
+}
+
+/// The bottom of that loop: interleave the user's result with the others'.
+fn gen_users_bottom(asm: &mut Vec<String>, m: &Model, p: &Plan) {
+    let k = m.per_user();
+    let src = p.xout[k - 1];
+    asm.push("// ---- interleave this user's result with the others', 4 values at a time ----".into());
+    asm.push(format!("    MOV  R1, #{}", USER_AT));
+    asm.push("    LDS  R0, [R1]".into());
+    asm.push(lit(2, src));
+    asm.push(lit(4, src + m.layers[k - 1].out_len()));
+    asm.push(lit(3, p.xin[k]));
+    for _ in 0..4 {
+        asm.push("    ADD  R3, R3, R0".into());
+    }
+    asm.push("Luser_out:".into());
+    for _ in 0..4 {
+        asm.push("    LDR  R5, [R2]".into());
+        asm.push("    STR  R5, [R3]".into());
+        asm.push("    ADDI R2, R2, #1".into());
+        asm.push("    ADDI R3, R3, #1".into());
+    }
+    asm.push(format!("    ADDI R3, R3, #{}", 4 * (m.users - 1)));
+    asm.push("    CMP  R2, R4".into());
+    asm.push("    BRn  Luser_out".into());
+    asm.push("    ADDI R0, R0, #1".into());
+    asm.push(format!("    MOV  R5, #{}", m.users));
+    asm.push("    CMP  R0, R5".into());
+    asm.push("    BRn  Luser".into());
 }
 
 // Register plan, per Conv kernel (one output pixel = one neuron over a KxK window):
@@ -538,7 +772,7 @@ fn gen_tc_prologue(asm: &mut Vec<String>, m: &Model, p: &Plan) {
 // fewer words than a tap loop that would need two more registers.
 fn gen_conv(asm: &mut Vec<String>, i: usize, l: &Layer, p: &Plan) {
     let Kind::Conv { h, w, cout, k, shift, .. } = l.kind else { unreachable!() };
-    let (xin, xout, wb) = (p.x[i], p.x[i + 1], p.w[i]);
+    let (xin, xout, wb) = (p.xin[i], p.xout[i], p.w[i]);
     let (oh, ow) = (h - k + 1, w - k + 1);
     let lb = |s: &str| format!("L{}_{}", i, s);
 
@@ -599,7 +833,7 @@ fn gen_conv(asm: &mut Vec<String>, i: usize, l: &Layer, p: &Plan) {
 //   R7 end of this output row, in R3 space
 fn gen_pool(asm: &mut Vec<String>, i: usize, l: &Layer, p: &Plan) {
     let Kind::Pool { c, h, w, k } = l.kind else { unreachable!() };
-    let (xin, xout) = (p.x[i], p.x[i + 1]);
+    let (xin, xout) = (p.xin[i], p.xout[i]);
     let (oh, ow) = (h / k, w / k);
     let lb = |s: &str| format!("L{}_{}", i, s);
 
@@ -650,7 +884,10 @@ fn gen_pool(asm: &mut Vec<String>, i: usize, l: &Layer, p: &Plan) {
 /// checkable: a wrong weight changes a score, whereas argmax hides it.
 fn gen_epilogue(asm: &mut Vec<String>, m: &Model, p: &Plan) {
     let last = m.layers.len() - 1;
-    let (xl, n) = (p.x[last + 1], m.layers[last].out_len());
+    let (xl, n) = (p.xin[last + 1], m.layers[last].out_len());
+    if m.users > 1 {
+        return gen_epilogue_users(asm, m.users, xl, n);
+    }
 
     asm.push("// ---- emit [len][scores...][argmax] ----".into());
     asm.push(lit(2, MMIO_TX));
@@ -676,6 +913,48 @@ fn gen_epilogue(asm: &mut Vec<String>, m: &Model, p: &Plan) {
     asm.push("    BR   Lemit".into());
     asm.push("Lemit_done:".into());
     asm.push("    STR  R5, [R2]".into());           // the prediction
+    asm.push("    RET".into());
+    asm.push("    RET  // sacrificial: the UART->DMA loader can drop the last word".into());
+}
+
+/// The same frame for each user in turn, off interleaved scores.
+///   R0 this user's first score    R1 scores per user    R2 the UART
+///   R3 scratch   R4 best score   R5 best index   R6 index   R7 scratch / score
+fn gen_epilogue_users(asm: &mut Vec<String>, users: usize, xl: usize, n: usize) {
+    asm.push(format!("// ---- for each of {} users: emit [len][scores...][argmax] ----", users));
+    asm.push(lit(2, MMIO_TX));
+    asm.push(lit(1, n));
+    asm.push(lit(0, xl));
+    asm.push("Lframe:".into());
+    asm.push("    ADDI R7, R1, #1".into());
+    asm.push("    STR  R7, [R2]".into());           // frame length
+    asm.push("    MOV  R4, #0".into());
+    asm.push("    MOV  R5, #0".into());
+    asm.push("    MOV  R6, #0".into());
+    asm.push("Lemit:".into());
+    asm.push("    CMP  R6, R1".into());
+    asm.push("    BRzp Lemit_done".into());
+    asm.push("    MOV  R3, #2".into());
+    asm.push("    SHR  R7, R6, R3".into());         // whole groups of 4 before this score,
+    asm.push(format!("    MOV  R3, #{}", 4 * (users - 1)));
+    asm.push("    MUL  R7, R7, R3".into());         // each followed by the other users' groups
+    asm.push("    ADD  R7, R7, R6".into());
+    asm.push("    ADD  R7, R7, R0".into());
+    asm.push("    LDR  R7, [R7]".into());
+    asm.push("    STR  R7, [R2]".into());           // emit this score
+    asm.push("    CMP  R7, R4".into());
+    asm.push("    BRnz Lemit_next".into());         // skip unless score > best
+    asm.push("    ADDI R4, R7, #0".into());
+    asm.push("    ADDI R5, R6, #0".into());
+    asm.push("Lemit_next:".into());
+    asm.push("    ADDI R6, R6, #1".into());
+    asm.push("    BR   Lemit".into());
+    asm.push("Lemit_done:".into());
+    asm.push("    STR  R5, [R2]".into());           // the prediction
+    asm.push("    ADDI R0, R0, #4".into());
+    asm.push(lit(7, xl + 4 * users));
+    asm.push("    CMP  R0, R7".into());
+    asm.push("    BRn  Lframe".into());
     asm.push("    RET".into());
     asm.push("    RET  // sacrificial: the UART->DMA loader can drop the last word".into());
 }
@@ -706,11 +985,10 @@ fn fout(acc: i64, shift: u32) -> u8 {
     (acc >> (8 + shift)).clamp(0, 255) as u8
 }
 
-/// Bit-exact model of what the hardware computes, from the same Model the code
-/// was generated from.
-fn eval(m: &Model) -> (Vec<Vec<u8>>, usize) {
-    let mut acts: Vec<Vec<u8>> = Vec::new();
-    let mut x: Vec<u8> = m.input.clone();
+/// Bit-exact model of what the hardware computes for one user, from the same
+/// Model the code was generated from: the scores and their argmax.
+fn eval(m: &Model, user: usize) -> (Vec<u8>, usize) {
+    let mut x: Vec<u8> = m.input[user * m.in_len()..][..m.in_len()].to_vec();
     for l in &m.layers {
         let out: Vec<u8> = match &l.kind {
             Kind::Dense { in_f, out_f, shift, weights } => (0..*out_f)
@@ -753,18 +1031,17 @@ fn eval(m: &Model) -> (Vec<Vec<u8>>, usize) {
                 out
             }
         };
-        x = out.clone();
-        acts.push(out);
+        x = out;
     }
     // argmax, first-wins, matching the epilogue's strict `>` comparison
-    let scores = acts.last().unwrap();
+    let scores = x;
     let mut best = 0usize;
     for (i, &v) in scores.iter().enumerate() {
         if v > scores[best] {
             best = i;
         }
     }
-    (acts, best)
+    (scores, best)
 }
 
 fn main() {
@@ -774,21 +1051,41 @@ fn main() {
     let graph: Graph = serde_json::from_str(&src).expect("bad graph JSON");
     let model = lower(graph).unwrap_or_else(|e| { eprintln!("ERROR: {}", e); std::process::exit(1) });
 
-    let tc = std::env::args().any(|a| a == "--tc");
-    let p = plan(&model, tc).unwrap_or_else(|e| { eprintln!("ERROR: {}", e); std::process::exit(1) });
-    check(&model, &p, tc).unwrap_or_else(|e| { eprintln!("ERROR: {}", e); std::process::exit(1) });
+    let flag = |f: &str| std::env::args().any(|a| a == f);
+    let mode = match (flag("--tc"), flag("--stream")) {
+        (false, false) => Mode::Fmac,
+        (true, false) => Mode::Tc,
+        (false, true) => Mode::Stream,
+        _ => { eprintln!("ERROR: --tc and --stream are two ways to run the same layers, pick one"); std::process::exit(1) }
+    };
+    let p = plan(&model, mode).unwrap_or_else(|e| { eprintln!("ERROR: {}", e); std::process::exit(1) });
+    check(&model, &p, mode).unwrap_or_else(|e| { eprintln!("ERROR: {}", e); std::process::exit(1) });
 
     let mut asm = vec![format!("// {} - generated by graph_compiler{}, do not edit",
-                               model.model_name, if tc { " --tc" } else { "" })];
-    if tc && model.layers.iter().any(|l| matches!(l.kind, Kind::Dense { .. })) {
-        gen_tc_prologue(&mut asm, &model, &p);
+                               model.model_name,
+                               match mode { Mode::Fmac => "", Mode::Tc => " --tc", Mode::Stream => " --stream" })];
+    let tc_prologue = mode == Mode::Tc && model.layers.iter().any(Layer::is_dense);
+    if tc_prologue {
+        gen_tc_prologue(&mut asm, model.users);
+    }
+    gen_pads(&mut asm, &model, &p, mode, tc_prologue && model.users < 4);
+    let per_user = model.per_user();
+    if per_user > 0 {
+        gen_users_top(&mut asm, &model, &p);
     }
     for (i, l) in model.layers.iter().enumerate() {
         match l.kind {
-            Kind::Dense { .. } if tc => gen_dense_tc(&mut asm, i, l, &p),
-            Kind::Dense { .. } => gen_dense(&mut asm, i, l, &p),
+            Kind::Dense { .. } => match mode {
+                Mode::Fmac => gen_dense(&mut asm, i, l, &p),
+                Mode::Tc => gen_dense_tc(&mut asm, i, l, &p, model.users),
+                // one chain runs them all
+                Mode::Stream => if i == 0 || !model.layers[i - 1].is_dense() { gen_stream(&mut asm, &p) },
+            },
             Kind::Conv { .. } => gen_conv(&mut asm, i, l, &p),
             Kind::Pool { .. } => gen_pool(&mut asm, i, l, &p),
+        }
+        if i + 1 == per_user {
+            gen_users_bottom(&mut asm, &model, &p);
         }
     }
     gen_epilogue(&mut asm, &model, &p);
@@ -799,23 +1096,26 @@ fn main() {
         std::process::exit(1);
     }
 
-    let (acts, pred) = eval(&model);
-    let scores = acts.last().unwrap();
-
     fs::create_dir_all("build").unwrap();
     let base = format!("build/{}", model.model_name);
+    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{:02X}\n", b)).collect::<String>();
     fs::write(format!("{}.asm", base), asm.join("\n") + "\n").unwrap();
-    fs::write(
-        format!("{}.data.hex", base),
-        p.image.iter().map(|b| format!("{:02X}\n", b)).collect::<String>(),
-    ).unwrap();
-    let mut expect: Vec<u8> = vec![(scores.len() + 1) as u8];
-    expect.extend_from_slice(scores);
-    expect.push(pred as u8);
-    fs::write(
-        format!("{}.expect.hex", base),
-        expect.iter().map(|b| format!("{:02X}\n", b)).collect::<String>(),
-    ).unwrap();
+    fs::write(format!("{}.data.hex", base), hex(&p.image)).unwrap();
+    let weights_file = format!("{}.weights.hex", base);
+    if mode == Mode::Stream {
+        fs::write(&weights_file, hex(&p.global)).unwrap();
+    } else {
+        let _ = fs::remove_file(&weights_file);     // left by an earlier --stream build
+    }
+    // one frame per user
+    let replies: Vec<(Vec<u8>, usize)> = (0..model.users).map(|u| eval(&model, u)).collect();
+    let mut expect: Vec<u8> = Vec::new();
+    for (scores, pred) in &replies {
+        expect.push((scores.len() + 1) as u8);
+        expect.extend_from_slice(scores);
+        expect.push(*pred as u8);
+    }
+    fs::write(format!("{}.expect.hex", base), hex(&expect)).unwrap();
 
     println!("model  {}", model.model_name);
     for (i, l) in model.layers.iter().enumerate() {
@@ -825,12 +1125,18 @@ fn main() {
             Kind::Pool { c, h, w, k } => format!("maxpool{}x{} {}x{}x{}", k, k, c, h, w),
         };
         println!("  layer {:<8} {:<34} weights@{:<6} out@{:<6} ({} bytes)",
-                 l.name, what, p.w[i], p.x[i + 1], l.out_len());
+                 l.name, what, p.w[i], p.xout[i], l.out_len());
     }
     println!("memory {} / {} bytes  ({} loaded, {} GPU-written)",
              p.total, model.memory_budget_bytes, p.image.len(), p.total - p.image.len());
     println!("kernel {} / {} words", words, ROM_WORDS);
-    println!("scores {:?}", scores);
-    println!("pred   {}", pred);
+    for (u, (scores, pred)) in replies.iter().enumerate() {
+        let who = if model.users > 1 { format!("user {}: ", u) } else { String::new() };
+        println!("{}scores {:?}", who, scores);
+        println!("{}pred   {}", who, pred);
+    }
     println!("wrote  {}.asm  {}.data.hex  {}.expect.hex", base, base, base);
+    if mode == Mode::Stream {
+        println!("       {} : {} bytes, send_kernel.py --load {:#x} {}", weights_file, p.global.len(), WEIGHTS_AT, weights_file);
+    }
 }

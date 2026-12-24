@@ -92,6 +92,14 @@ module decoder #(
     output reg decoded_tmawait,    // TMAWAIT      : RET with bit 2 (0xF004)
     output reg decoded_tma_global, // TMAG: the TMA source is global memory
 
+    // Weight-streaming engine (stream_engine.sv)
+    output reg decoded_smv,        // SMV Rs       : MACL with rd field 4
+    output reg decoded_swait,      // SWAIT        : RET with bit 4 (0xF010)
+
+    // GPAGE Rs: Rs picks this lane's 64 KB page of global memory (ADDB with
+    // rd field 1)
+    output reg decoded_gpage,
+
     // LDG/STG: the load/store addresses global (SDRAM) memory through the L1
     // (LDR with imm bit 4, STR with rd field bit 1)
     output reg decoded_global,
@@ -177,6 +185,9 @@ module decoder #(
             decoded_tma <= 0;
             decoded_tmawait <= 0;
             decoded_tma_global <= 0;
+            decoded_smv <= 0;
+            decoded_swait <= 0;
+            decoded_gpage <= 0;
             decoded_global <= 0;
             decoded_cbar <= 0;
             decoded_mma2 <= 0;
@@ -235,6 +246,9 @@ module decoder #(
                 decoded_tma <= 0;
                 decoded_tmawait <= 0;
                 decoded_tma_global <= 0;
+                decoded_smv <= 0;
+                decoded_swait <= 0;
+                decoded_gpage <= 0;
                 decoded_global <= 0;
                 decoded_cbar <= 0;
                 decoded_mma2 <= 0;
@@ -334,11 +348,15 @@ module decoder #(
                         //            (shared memory), imm[4:3] TMEM tile,
                         //            imm[5] accumulate
                         //   2  TCFG  tensor-core config from rs
+                        //   3  MMA2  MMA with B split across the core pair
+                        //   4  SMV   start the weight-streaming engine on
+                        //            the descriptor at data-memory [rs]
                         case (instruction[11:9])
                             3'b000: decoded_mac_load <= 1;
                             3'b001: begin decoded_mma  <= 1; decoded_tc_op <= 1; end
                             3'b010: begin decoded_tcfg <= 1; decoded_tc_op <= 1; end
                             3'b011: begin decoded_mma <= 1; decoded_mma2 <= 1; decoded_tc_op <= 1; end
+                            3'b100: decoded_smv <= 1;
                             default: ;
                         endcase
                     end
@@ -374,10 +392,12 @@ module decoder #(
                         // instruction[10] = 1 instead makes it TMA: copy
                         // imm[5:3] words (0 = 8) from data memory at [rs] to
                         // shared memory at [rt], asynchronously.
+                        // instruction[9] alone (rd field 1) is GPAGE.
                         if (instruction[10]) begin
                             decoded_tma        <= 1;
                             decoded_tma_global <= instruction[9];  // TMAG
                         end
+                        else if (instruction[11:9] == 3'b001) decoded_gpage <= 1;
                         else if (instruction[11]) decoded_wbase_add <= 1;
                         else                      decoded_base_add  <= 1;
                     end
@@ -401,6 +421,8 @@ module decoder #(
                         end else if (instruction[3] == 1'b1) begin
                             decoded_bar  <= 1;            // CBAR (0xF008): a BAR that
                             decoded_cbar <= 1;            // also waits for the peer block
+                        end else if (instruction[4] == 1'b1) begin
+                            decoded_swait <= 1;           // SWAIT (0xF010)
                         end else begin
                             decoded_ret <= 1;                     
                         end
