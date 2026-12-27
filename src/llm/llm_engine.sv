@@ -738,31 +738,54 @@ module llm_engine (
     //       softmax lane 1; the output pass's high half
     //   S2: the head job's product; the norm's lane 0 t r
     //   S3: the norm's lane 1 t r
-    // Each user takes the product into its own register in the cycle its operands are here.
+    // Each user reads the product the cycle after its operands went in, from the multiplier's own
+    // output register (on the board, every multiplier has its A, B and output registers on: no path
+    // goes through a multiply).
     // ------------------------------------------------------------------
     reg  signed [17:0] m0_a, m0_b, m1_a, m1_b, m2_a, m2_b, m3_a, m3_b;
-    // S0 and S1 take their operands into registers: each user's product comes the cycle after its operands
+    // S0 and S1: the operands into the multipliers' A and B registers; each user's product, in the
+    // output register, comes the cycle after that
+    wire signed [35:0] mp0_r, mp1_r;
+`ifdef SYNTH
+    MULT18X18 #(.AREG(1'b1), .BREG(1'b1), .OUT_REG(1'b1), .PIPE_REG(1'b0), .ASIGN_REG(1'b0), .BSIGN_REG(1'b0),
+                .SOA_REG(1'b0), .MULT_RESET_MODE("SYNC")) u_s0 (
+        .A(m0_a), .B(m0_b), .SIA(18'd0), .SIB(18'd0), .ASIGN(1'b1), .BSIGN(1'b1), .ASEL(1'b0), .BSEL(1'b0),
+        .CE(1'b1), .CLK(clk), .RESET(1'b0), .DOUT(mp0_r), .SOA(), .SOB());
+    MULT18X18 #(.AREG(1'b1), .BREG(1'b1), .OUT_REG(1'b1), .PIPE_REG(1'b0), .ASIGN_REG(1'b0), .BSIGN_REG(1'b0),
+                .SOA_REG(1'b0), .MULT_RESET_MODE("SYNC")) u_s1 (
+        .A(m1_a), .B(m1_b), .SIA(18'd0), .SIB(18'd0), .ASIGN(1'b1), .BSIGN(1'b1), .ASEL(1'b0), .BSEL(1'b0),
+        .CE(1'b1), .CLK(clk), .RESET(1'b0), .DOUT(mp1_r), .SOA(), .SOB());
+`else
     reg  signed [17:0] m0_ar, m0_br, m1_ar, m1_br;
-    always @(posedge clk) begin m0_ar <= m0_a; m0_br <= m0_b; m1_ar <= m1_a; m1_br <= m1_b; end
-    wire signed [35:0] mp0 = m0_ar * m0_br, mp1 = m1_ar * m1_br;
-    // S2 and S3 take their operands into the multipliers' own registers (AREG, BREG): the wire
-    // to a multiplier and the multiply get a cycle each; each user's product comes the cycle
-    // after its operands, as for S0 and S1
+    reg  signed [35:0] mp0_q, mp1_q;
+    always @(posedge clk) begin
+        m0_ar <= m0_a; m0_br <= m0_b; m1_ar <= m1_a; m1_br <= m1_b;
+        mp0_q <= m0_ar * m0_br; mp1_q <= m1_ar * m1_br;
+    end
+    assign mp0_r = mp0_q; assign mp1_r = mp1_q;
+`endif
+    // S2 and S3 take their operands into the multipliers' own registers (AREG, BREG), the products
+    // into their output registers (OUT_REG): each user's product comes the cycle after its
+    // operands, as for S0 and S1
     wire signed [35:0] mp2, mp3;
 `ifdef SYNTH
-    MULT18X18 #(.AREG(1'b1), .BREG(1'b1), .OUT_REG(1'b0), .PIPE_REG(1'b0), .ASIGN_REG(1'b0), .BSIGN_REG(1'b0),
+    MULT18X18 #(.AREG(1'b1), .BREG(1'b1), .OUT_REG(1'b1), .PIPE_REG(1'b0), .ASIGN_REG(1'b0), .BSIGN_REG(1'b0),
                 .SOA_REG(1'b0), .MULT_RESET_MODE("SYNC")) u_s2 (
         .A(m2_a), .B(m2_b), .SIA(18'd0), .SIB(18'd0), .ASIGN(1'b1), .BSIGN(1'b1), .ASEL(1'b0), .BSEL(1'b0),
         .CE(1'b1), .CLK(clk), .RESET(1'b0), .DOUT(mp2), .SOA(), .SOB());
-    MULT18X18 #(.AREG(1'b1), .BREG(1'b1), .OUT_REG(1'b0), .PIPE_REG(1'b0), .ASIGN_REG(1'b0), .BSIGN_REG(1'b0),
+    MULT18X18 #(.AREG(1'b1), .BREG(1'b1), .OUT_REG(1'b1), .PIPE_REG(1'b0), .ASIGN_REG(1'b0), .BSIGN_REG(1'b0),
                 .SOA_REG(1'b0), .MULT_RESET_MODE("SYNC")) u_s3 (
         .A(m3_a), .B(m3_b), .SIA(18'd0), .SIB(18'd0), .ASIGN(1'b1), .BSIGN(1'b1), .ASEL(1'b0), .BSEL(1'b0),
         .CE(1'b1), .CLK(clk), .RESET(1'b0), .DOUT(mp3), .SOA(), .SOB());
 `else
     reg  signed [17:0] m2_ar, m2_br, m3_ar, m3_br;
-    always @(posedge clk) begin m2_ar <= m2_a; m2_br <= m2_b; m3_ar <= m3_a; m3_br <= m3_b; end
-    assign mp2 = m2_ar * m2_br;
-    assign mp3 = m3_ar * m3_br;
+    reg  signed [35:0] mp2_q, mp3_q;
+    always @(posedge clk) begin
+        m2_ar <= m2_a; m2_br <= m2_b; m3_ar <= m3_a; m3_br <= m3_b;
+        mp2_q <= m2_ar * m2_br; mp3_q <= m3_ar * m3_br;
+    end
+    assign mp2 = mp2_q;
+    assign mp3 = mp3_q;
 `endif
     wire eu_on = eu_busy || e1b_v || e2_v || e2b_v || e3s_v || e3b_v || e4_v;
     // whose turn it is: registered, a cycle late. Every unit's first product comes two or
@@ -807,7 +830,7 @@ module llm_engine (
     // stages: Q1 (two products), Q1b (their sum), Q2 (shifted), Q3 (the phase's op), Q4 (write back)
     reg        q1_v, q1b_v, q2_v, q3_v, q4_v;
     reg [2:0]  q1_u, q1b_u, q2_u, q3_u, q4_u;
-    reg signed [21:0] q1_lo, q1_hi;      // acc[11:0] (unsigned) * M, acc[23:12] * M
+    wire signed [21:0] q1_lo, q1_hi;     // acc[11:0] (unsigned) * M, acc[23:12] * M: the multipliers' output registers
     // their multipliers' operands, as pp_acc[0] and pp_m will hold them: on the board the multipliers'
     // own A and B registers take them (the wire to a multiplier and the multiply get a cycle each)
     wire        pp_ld  = res_v && dp_kind == K_MAT;
@@ -815,18 +838,25 @@ module llm_engine (
     wire [7:0]  ppm_d  = pp_ld ? ms_q[8 * res_row[1:0] +: 8] : pp_m;
     wire signed [35:0] q1_lo_p, q1_hi_p;
 `ifdef SYNTH
-    MULT18X18 #(.AREG(1'b1), .BREG(1'b1), .OUT_REG(1'b0), .PIPE_REG(1'b0), .ASIGN_REG(1'b0), .BSIGN_REG(1'b0),
+    MULT18X18 #(.AREG(1'b1), .BREG(1'b1), .OUT_REG(1'b1), .PIPE_REG(1'b0), .ASIGN_REG(1'b0), .BSIGN_REG(1'b0),
                 .SOA_REG(1'b0), .MULT_RESET_MODE("SYNC")) u_q1lo (
         .A({6'd0, ppa0_d[11:0]}), .B({10'd0, ppm_d}), .SIA(18'd0), .SIB(18'd0), .ASIGN(1'b1), .BSIGN(1'b1),
         .ASEL(1'b0), .BSEL(1'b0), .CE(1'b1), .CLK(clk), .RESET(1'b0), .DOUT(q1_lo_p), .SOA(), .SOB());
-    MULT18X18 #(.AREG(1'b1), .BREG(1'b1), .OUT_REG(1'b0), .PIPE_REG(1'b0), .ASIGN_REG(1'b0), .BSIGN_REG(1'b0),
+    MULT18X18 #(.AREG(1'b1), .BREG(1'b1), .OUT_REG(1'b1), .PIPE_REG(1'b0), .ASIGN_REG(1'b0), .BSIGN_REG(1'b0),
                 .SOA_REG(1'b0), .MULT_RESET_MODE("SYNC")) u_q1hi (
         .A({{6{ppa0_d[23]}}, ppa0_d[23:12]}), .B({10'd0, ppm_d}), .SIA(18'd0), .SIB(18'd0), .ASIGN(1'b1), .BSIGN(1'b1),
         .ASEL(1'b0), .BSEL(1'b0), .CE(1'b1), .CLK(clk), .RESET(1'b0), .DOUT(q1_hi_p), .SOA(), .SOB());
 `else
-    assign q1_lo_p = $signed({1'b0, pp_acc[0][11:0]}) * $signed({1'b0, pp_m});
-    assign q1_hi_p = $signed(pp_acc[0][23:12]) * $signed({1'b0, pp_m});
+    reg signed [35:0] q1_lo_q, q1_hi_q;
+    always @(posedge clk) begin
+        q1_lo_q <= $signed({1'b0, pp_acc[0][11:0]}) * $signed({1'b0, pp_m});
+        q1_hi_q <= $signed(pp_acc[0][23:12]) * $signed({1'b0, pp_m});
+    end
+    assign q1_lo_p = q1_lo_q;
+    assign q1_hi_p = q1_hi_q;
 `endif
+    assign q1_lo = q1_lo_p[21:0];
+    assign q1_hi = q1_hi_p[21:0];
     reg [7:0]  q1_sh, q1b_sh;
     reg [3:0]  q1b_shm1;
     reg        q1c_v;
@@ -838,9 +868,9 @@ module llm_engine (
     reg signed [32:0] q2_y;
     reg signed [17:0] q2_xold;           // P_RES: the residual's value in this row's lane
     reg signed [15:0] q2_silu;
-    reg signed [23:0] q3_rot [0:1];      // even channel: e c, e s; odd: o s, o c
+    wire signed [23:0] q3_rot_0 = mp0_r[23:0], q3_rot_1 = mp1_r[23:0];   // even channel: e c, e s; odd: o s, o c
     reg signed [17:0] q3_x;
-    reg signed [31:0] q3_silu_prod;
+    wire signed [31:0] q3_silu_prod = mp0_r[31:0];
     reg        q3_first;
     // per user, in LUT RAM: k/q: the even channel of a rotary pair, the group's first rotated
     // pair; w13: the gate of this output; v: the largest magnitude in the head, per buffer
@@ -886,15 +916,15 @@ module llm_engine (
     always @(posedge clk) begin rot_m0 <= pp_ch[0] ? rot_s : rot_c; rot_m1 <= pp_ch[0] ? rot_c : rot_s; end
     always @(posedge clk) pecs_q <= pecs[q3_u];                   // for Q4
     wire [47:0] pecs_rd = pecs_q;
-    wire signed [24:0] rot_re = (($signed(pecs_rd[23:0]) - q3_rot[0]) >>> 9) + 25'sd1;
-    wire signed [24:0] rot_im = (($signed(pecs_rd[47:24]) + q3_rot[1]) >>> 9) + 25'sd1;
+    wire signed [24:0] rot_re = (($signed(pecs_rd[23:0]) - q3_rot_0) >>> 9) + 25'sd1;
+    wire signed [24:0] rot_im = (($signed(pecs_rd[47:24]) + q3_rot_1) >>> 9) + 25'sd1;
     wire signed [15:0] rot_e = rot_re[16:1], rot_o = rot_im[16:1];
     // w13: silu(g) * w >> 14, clipped to 8 bits
     wire signed [18:0] silu_r = ((q3_silu_prod >>> 13) + 19'sd1) >>> 1;
     wire signed [47:0] silu_c = clip_sym(silu_r, 7);
     wire signed [7:0]  silu_b = silu_c[7:0];
     // the shared square (EU, PP; they never run together), and the sum-of-squares update
-    reg signed [35:0] sq_r;
+    wire signed [35:0] sq_r = mp0_r;
     reg        sq_v, sq_first, sqa_v, sqa_first;
     reg [2:0]  sqa_u;
     reg [2:0]  sq_u;
@@ -929,7 +959,7 @@ module llm_engine (
         sqa_v <= e4_v || (q3_v && pp_mode == P_RES);
         sqa_u <= e4_v ? eu_u : q3_u;
         sqa_first <= e4_v ? (e4_i == 0) : q3_first;
-        sq_r <= mp0; sq_v <= sqa_v; sq_u <= sqa_u; sq_first <= sqa_first;
+        sq_v <= sqa_v; sq_u <= sqa_u; sq_first <= sqa_first;
         if (sq_v) ss[sq_u] <= (sq_first ? 44'd0 : ss_rd) + {8'd0, sq_r};
         // ---- the row
         if (reset) pp_run <= 1'b0;
@@ -950,8 +980,6 @@ module llm_engine (
         // Q0 -> Q1: the products with the row's multiplier
         q1_u <= pp_u[2:0];
         res_pp_a <= pp_u[2:0] * 36 + pp_row[8:3];              // RES's word for Q1 (read at Q1, used at Q1b)
-        q1_lo <= q1_lo_p[21:0];
-        q1_hi <= q1_hi_p[21:0];
         q1_sh <= (pp_mode == P_QKV) ? (pp_blk == 0 ? shk : pp_blk == 1 ? shv : shq)
                : (pp_mode == P_W13) ? (pp_row[0] ? shw : shg)
                : (pp_mode == P_CLS) ? pp_sh : (layer_w2 ? shw2 : shwo);
@@ -997,8 +1025,6 @@ module llm_engine (
         if (q3_vrow && (pp_ch == 0 || q3_abs > amax_v[{pp_buf, q3_u}])) amax_v[{pp_buf, q3_u}] <= q3_abs;
         if (q3_v) begin
             // the shared multipliers' products of Q2c's operands
-            if (pp_mode == P_QKV && pp_blk != 1) begin q3_rot[0] <= mp0; q3_rot[1] <= mp1; end
-            if (pp_mode == P_W13 && pp_row[0]) q3_silu_prod <= mp0;
             if (pp_mode == P_RES) begin
                 res_we <= 1'b1; res_waddr <= q3_ra; res_lane <= pp_row[2:0]; res_wval <= q3_x;
             end
@@ -1011,7 +1037,7 @@ module llm_engine (
         q5_hj_kind <= pp_blk; q5_hj_head <= pp_h;
         if (q4_v) begin
             case (pp_mode)
-                P_QKV: if (pp_blk != 1 && !pp_ch[0]) pecs[q4_u] <= {q3_rot[1], q3_rot[0]};
+                P_QKV: if (pp_blk != 1 && !pp_ch[0]) pecs[q4_u] <= {q3_rot_1, q3_rot_0};
                 else if (pp_blk != 1) begin
                     if (pp_ch[1] == 1'b0) gb[q4_u] <= {rot_o, rot_e};
                     else begin
@@ -1089,7 +1115,7 @@ module llm_engine (
     reg signed [17:0] s0_q [0:2];
     reg        s0_sub3, s0_sub4, s0_neg, s0b_neg;
     reg signed [19:0] s0b_n;
-    reg signed [35:0] s2_prod;
+    wire signed [35:0] s2_prod = mp2;
     reg        s1r_v, s1r_mode;
     reg [5:0]  s1r_i, s1s_i;
     reg        s1s_v, s1s_mode;
@@ -1266,7 +1292,6 @@ module llm_engine (
             // s1s -> s2
             s2_v <= s1s_v; s2_i <= s1s_i;
             s2_sum_mode <= s1s_mode;
-            s2_prod <= mp2;
             // s2 -> s3: shift and store
             s3_v <= s2_v;
             if (s2_v) begin
@@ -1323,9 +1348,9 @@ module llm_engine (
     reg [5:0]  n2_e, n3_e, n4_e;
     reg [4:0]  n4_sv;                    // n4's shift, s2 - 10 + e, worked out at n3
     reg [16:0] n2_r, n3_r;
-    reg signed [34:0] n2_p [0:1];
+    wire signed [34:0] n2_p0 = mp0_r[34:0], n2_p1 = mp1_r[34:0];
     reg signed [17:0] n3_t [0:1];
-    reg signed [35:0] n4_p [0:1];
+    wire signed [35:0] n4_p0 = mp2, n4_p1 = mp3;
     always @(posedge clk) rsqrt_q <= rsqrt_rom[nu_m];
     // lane 0's multiplier, which the embedding also uses (the two never run together)
     wire [31:0] nu_g = n1_q[0] ? ckb_q : cka_q;                  // lanes 2q, 2q+1's gains
@@ -1385,18 +1410,15 @@ module llm_engine (
             n1c_v <= n1b_v; n1c_u <= n1b_u; n1c_w <= n1b_w; n1c_q <= n1b_q; n1c_e <= n1b_e; n1c_r <= n1b_r;
             // n1c -> n2
             n2_v <= n1c_v; n2_u <= n1c_u; n2_w <= n1c_w; n2_q <= n1c_q; n2_e <= n1c_e; n2_r <= n1c_r;
-            n2_p[0] <= mp0; n2_p[1] <= mp1;
             // n2 -> n3: >> 16
             n3_v <= n2_v; n3_u <= n2_u; n3_w <= n2_w; n3_q <= n2_q; n3_e <= n2_e;
-            for (int j = 0; j < 2; j = j + 1) n3_t[j] <= ((n2_p[j] >>> 15) + 35'sd1) >>> 1;
+            n3_t[0] <= ((n2_p0 >>> 15) + 35'sd1) >>> 1; n3_t[1] <= ((n2_p1 >>> 15) + 35'sd1) >>> 1;
             n3_r <= n2_r;
             // n3 -> n3b: * r (S2, S3), whose operands went in at n3
             n3b_v <= n3_v; n3b_u <= n3_u; n3b_w <= n3_w; n3b_q <= n3_q; n3b_e <= n3_e;
             // n3b -> n4
             n4_v <= n3b_v; n4_u <= n3b_u; n4_w <= n3b_w; n4_q <= n3b_q; n4_e <= n3b_e;
             n4_sv <= nu_s2[4:0] - 5'd10 + n3b_e[4:0];
-            n4_p[0] <= mp2;
-            n4_p[1] <= mp3;
         end
     end
     // n4 -> n5: >> (s2 + e) - 1, s2 in 10..13 (llm_int), e in 0..18; n5 -> XB: rounded, clipped to
@@ -1420,7 +1442,7 @@ module llm_engine (
     reg [5:0]  n5_w;
     reg signed [47:0] nu_c [0:1];
     always @(*) for (int j = 0; j < 2; j = j + 1) begin
-        nu_p9[j] = n4_p[j] >>> 9;                                   // |n4_p| < 2^35
+        nu_p9[j] = (j == 0 ? n4_p0 : n4_p1) >>> 9;                                   // |n4_p| < 2^35
         nu_t[j]  = nu_p9[j] >>> nu_sv;
         nu_rr[j] = n5_t[j];
         nu_c[j]  = clip_sym(nu_rr[j], 7);
@@ -1448,12 +1470,11 @@ module llm_engine (
     reg        e1_v, e1b_v, e2_v, e2b_v, e3_v, e4_v;
     reg [8:0]  e2b_i;
     reg [8:0]  e1b_i;
-    reg signed [8:0]  e1b_q;
     reg signed [15:0] e1b_g;
     reg [8:0]  e1_i, e2_i, e3_i, e4_i;
-    reg signed [16:0] e2_p;
+    wire signed [16:0] e2_p;             // q * M, the multiplier's output register
     reg signed [15:0] e2_g;
-    reg signed [32:0] e3_p;
+    wire signed [32:0] e3_p = mp1_r[32:0];
     reg signed [17:0] e4_x;
     always @(*) begin
         ebuf_raddr = eu_int8 ? eu_i[8:2] : {1'b0, eu_i[8:3]};
@@ -1465,6 +1486,20 @@ module llm_engine (
         e1_nib  = ebuf_q[4 * e1_i[2:0] +: 4];
     end
     wire signed [8:0] eu_q = eu_int8 ? {e1_byte[7], e1_byte} : {{5{e1_nib[3]}}, e1_nib};
+    // e1 -> e2: q * M, with the operands in A and B (e1b) and the product in the output register (e2)
+    wire signed [17:0] e2_pf;
+`ifdef SYNTH
+    MULT9X9 #(.AREG(1'b1), .BREG(1'b1), .OUT_REG(1'b1), .PIPE_REG(1'b0), .ASIGN_REG(1'b0), .BSIGN_REG(1'b0),
+              .SOA_REG(1'b0), .MULT_RESET_MODE("SYNC")) u_e2 (
+        .A(eu_q), .B({1'b0, eu_M}), .SIA(9'd0), .SIB(9'd0), .ASIGN(1'b1), .BSIGN(1'b1), .ASEL(1'b0), .BSEL(1'b0),
+        .CE(1'b1), .CLK(clk), .RESET(1'b0), .DOUT(e2_pf), .SOA(), .SOB());
+`else
+    reg signed [8:0]  e1b_q, e1b_m;
+    reg signed [17:0] e2_pq;
+    always @(posedge clk) begin e1b_q <= eu_q; e1b_m <= $signed({1'b0, eu_M}); e2_pq <= e1b_q * e1b_m; end
+    assign e2_pf = e2_pq;
+`endif
+    assign e2_p = e2_pf[16:0];
     wire signed [18:0] eu_t = (e3_p >>> 14) >>> eu_sh3;                         // she - 15 = she[2:0] - 7 (mod 8)
     wire signed [18:0] eu_r = (eu_t + 19'sd1) >>> 1;
     reg        e3b_v, e3s_v;
@@ -1483,16 +1518,14 @@ module llm_engine (
                 e1_v <= 1'b1; e1_i <= eu_i; eu_i <= eu_i + 9'd1;
             end
             // e1: EBUF and the gains were read -> e1b: the value and its gain
-            e1b_v <= e1_v; e1b_i <= e1_i; e1b_q <= eu_q; e1b_g <= g_q[16 * e1_i[1:0] +: 16];
+            e1b_v <= e1_v; e1b_i <= e1_i; e1b_g <= g_q[16 * e1_i[1:0] +: 16];
             // e1b -> e2: q * M
             e2_v <= e1b_v; e2_i <= e1b_i;
-            e2_p <= e1b_q * $signed({1'b0, eu_M});
             e2_g <= e1b_g;
             // e2 -> e2b: * Ge (S1), whose operands went in at e2
             e2b_v <= e2_v; e2b_i <= e2_i;
             // e2b -> e3
             e3_v <= e2b_v; e3_i <= e2b_i;
-            e3_p <= mp1;
             // e3 -> e4: >> she, clipped
             e3s_v <= e3_v; e3s_i <= e3_i; e3s_t <= eu_t;
             // e3s -> e3b: rounded
@@ -1592,7 +1625,7 @@ module llm_engine (
     reg signed [7:0] m6_s [0:1];         // its shift
     reg [16:0] m2_diff [0:1];
     reg [7:0]  m2_vs [0:1], m3_vs [0:1], m4_vs [0:1];
-    reg [32:0] m3_dp [0:1];
+    wire [32:0] m3_dp0 = mp0_r[32:0], m3_dp1 = mp1_r[32:0];
     reg [9:0]  m4_d [0:1];
     reg [7:0]  sm_w [0:H-1];             // the position's weights
     // the share: rshift(EXP2[d % 32], d / 32 + 3); 0 once the shift passes 11
@@ -1655,7 +1688,7 @@ module llm_engine (
     assign m4_tsum[0] = m4_tot[0] + m5_sh[0];
     assign m4_tsum[1] = m4_tot[1] + m5_sh[1];
     always @(*) for (int i = 0; i < 2; i = i + 1) begin
-        m3_r[i] = ((m3_dp[i] >> (SKAP - 1)) + 33'd1) >> 1;
+        m3_r[i] = (((((i == 0) ? m3_dp0 : m3_dp1) >> (SKAP - 1))) + 33'd1) >> 1;
         m4_tot[i] = tot[3 * i];
         for (int c = 1; c < 3; c = c + 1) if (m5_c == c) m4_tot[i] = tot[3 * i + c];
     end
@@ -1683,7 +1716,6 @@ module llm_engine (
             for (int i = 0; i < 2; i = i + 1) m2b_vs[i] <= m2_vs[i];
             // m2b -> m3
             m3_v <= m2b_v; m3_t <= m2b_t; m3_c <= m2b_c;
-            m3_dp[0] <= mp0[32:0]; m3_dp[1] <= mp1[32:0];
             for (int i = 0; i < 2; i = i + 1) m3_vs[i] <= m2b_vs[i];
             // m3 -> m4: d = min(rshift(dp, skap), 1023)
             m4_v <= m3_v; m4_t <= m3_t; m4_c <= m3_c;
@@ -1767,8 +1799,8 @@ module llm_engine (
     reg signed [17:0] o1b_v18;
     reg [20:0] o1b_ro;
     reg [2:0]  o1_h;
-    reg signed [28:0] o2_lo;
-    reg signed [29:0] o2_hi;
+    wire signed [28:0] o2_lo = mp0_r[28:0];   // (S0's and S1's output registers)
+    wire signed [29:0] o2_hi = mp1_r[29:0];
     reg signed [41:0] o2b_p;
     reg [7:0]  o3_b;
     reg signed [23:0] o1_vacc;
@@ -1810,7 +1842,6 @@ module llm_engine (
             o1c_v <= o1b_v; o1c_j <= o1b_j; o1c_l <= o1b_l;
             // A1c -> A2
             o2_v <= o1c_v; o2_j <= o1c_j; o2_l <= o1c_l;
-            o2_lo <= mp0; o2_hi <= mp1;
             // A2: their sum
             o2b_v <= o2_v; o2b_j <= o2_j; o2b_l <= o2_l;
             o2b_p <= (o2_hi <<< 10) + o2_lo;
