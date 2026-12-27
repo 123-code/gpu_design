@@ -11,7 +11,7 @@
 // silently predicted nonsense. Here the planner assigns every address and the
 // code generator asks the planner for them, so they cannot disagree.
 //
-// Usage: cargo run --bin graph_compiler -- [models/foo.json] [--tc | --stream]
+// Usage: cargo run --bin graph_compiler -- [models/foo.json] [--tc | --stream] [--rom-words N]
 //
 //   --tc  lower every Linear onto the tensor core (MMA kind u8: int8 weights x
 //         uint8 activations) instead of FMAC loops: TMA stages a 4x4 weight
@@ -26,6 +26,11 @@
 //         memory then holds activations only. Also writes
 //         build/NAME.weights.hex, which the host loads at global address
 //         WEIGHTS_AT before the launch (send_kernel.py --load).
+//
+// Segments. A kernel longer than the 256-word instruction memory is cut at
+// layer boundaries into segments, NAME.asm then NAME.seg1.asm ..., that the
+// host launches one after another, with the data image only in the first; see
+// split() below. --rom-words N splits as if the memory held N words (tests).
 //
 // Several users. If the input tensor holds 2, 3 or 4 times as many values as
 // its shape says, they are that many separate inputs, back to back. Every
@@ -959,6 +964,81 @@ fn gen_epilogue_users(asm: &mut Vec<String>, users: usize, xl: usize, n: usize) 
     asm.push("    RET  // sacrificial: the UART->DMA loader can drop the last word".into());
 }
 
+// ---- segments: models whose code does not fit the instruction memory ----
+//
+// The kernel is cut at layer boundaries into segments that the host launches
+// one after another. Nothing has to be carried over but memory: every layer
+// sets up its own registers, the data memories keep their contents across
+// launches (a run frame with no payload writes none of them), and so does
+// shared memory, though each segment with a tensor-core Linear redoes the
+// tensor-core prologue rather than rely on that. Every segment but the last
+// ends by emitting one byte, its number: the DMA ignores the UART while the
+// GPU runs, so the host sends the next segment only once that byte arrives
+// (one per block of the launch).
+
+/// A piece of the kernel that has to stay inside one launch.
+struct Unit {
+    asm: Vec<String>,
+    /// has a tensor-core Linear (needs the prologue in its segment)
+    tc: bool,
+}
+
+/// The end of segment k: emit k, then stop.
+fn gen_segment_end(asm: &mut Vec<String>, k: usize) {
+    asm.push(format!("// ---- end of segment {}: emit {} so the host sends segment {} ----", k, k, k + 1));
+    asm.push(lit(2, MMIO_TX));
+    asm.push(lit(3, k));
+    asm.push("    STR  R3, [R2]".into());
+    asm.push("    RET".into());
+    asm.push("    RET  // sacrificial: the UART->DMA loader can drop the last word".into());
+}
+
+/// Pack the units into as few segments as fit `rom` words each, in order.
+fn split(title: &str, head: Vec<String>, units: Vec<Unit>, tail: Vec<String>, rom: usize,
+         tc_prologue: bool, users: usize) -> Result<Vec<Vec<String>>, String> {
+    let mut pro = Vec::new();
+    if tc_prologue {
+        gen_tc_prologue(&mut pro, users);
+    }
+    let mut end = Vec::new();
+    gen_segment_end(&mut end, 63);              // the longest a marker gets
+    let (pro_w, end_w, tail_w) = (word_count(&pro), word_count(&end), word_count(&tail));
+
+    let mut segs: Vec<Vec<String>> = Vec::new();
+    let mut seg = vec![title.to_string()];
+    seg.extend(head);
+    let mut has_pro = tc_prologue;              // the head starts with it
+    let mut empty = true;                       // no unit in `seg` yet
+    let n = units.len();
+    for (j, u) in units.into_iter().enumerate() {
+        let finish = if j + 1 == n { tail_w } else { end_w };
+        let cost = |has_pro: bool| word_count(&u.asm) + if u.tc && !has_pro { pro_w } else { 0 } + finish;
+        if !empty && word_count(&seg) + cost(has_pro) > rom {
+            let k = segs.len();
+            gen_segment_end(&mut seg, k);
+            segs.push(seg);
+            seg = vec![format!("{} - segment {}", title, k + 1)];
+            has_pro = false;
+        }
+        if u.tc && !has_pro {
+            seg.extend(pro.iter().cloned());
+            has_pro = true;
+        }
+        seg.extend(u.asm);
+        empty = false;
+        if word_count(&seg) + finish > rom {
+            return Err(format!("segment {} alone is {} words, more than the {} an instruction memory holds",
+                               segs.len(), word_count(&seg) + finish, rom));
+        }
+    }
+    seg.extend(tail);
+    segs.push(seg);
+    if segs.len() > 64 {
+        return Err(format!("{} segments; a marker byte numbers at most 64", segs.len()));
+    }
+    Ok(segs)
+}
+
 /// Words the assembler will emit, so the 256-word ROM limit is a compile error
 /// rather than a wrapped branch target at runtime.
 fn word_count(asm: &[String]) -> usize {
@@ -1061,45 +1141,85 @@ fn main() {
     let p = plan(&model, mode).unwrap_or_else(|e| { eprintln!("ERROR: {}", e); std::process::exit(1) });
     check(&model, &p, mode).unwrap_or_else(|e| { eprintln!("ERROR: {}", e); std::process::exit(1) });
 
-    let mut asm = vec![format!("// {} - generated by graph_compiler{}, do not edit",
-                               model.model_name,
-                               match mode { Mode::Fmac => "", Mode::Tc => " --tc", Mode::Stream => " --stream" })];
+    // --rom-words N: pretend the instruction memory is smaller, so tests can
+    // force a model to split into segments
+    let rom_words = std::env::args().skip_while(|a| a != "--rom-words").nth(1)
+        .map(|v| v.parse::<usize>().unwrap_or_else(|_| { eprintln!("ERROR: --rom-words takes a number"); std::process::exit(1) }))
+        .unwrap_or(ROM_WORDS)
+        .min(ROM_WORDS);
+    let title = format!("// {} - generated by graph_compiler{}, do not edit",
+                        model.model_name,
+                        match mode { Mode::Fmac => "", Mode::Tc => " --tc", Mode::Stream => " --stream" });
+
+    // The kernel as pieces that must each stay inside one launch: what runs
+    // once at the start, one unit per layer (the per-user loop and a chain of
+    // streamed Linears are one unit each), and the epilogue.
     let tc_prologue = mode == Mode::Tc && model.layers.iter().any(Layer::is_dense);
+    let mut head = Vec::new();
     if tc_prologue {
-        gen_tc_prologue(&mut asm, model.users);
+        gen_tc_prologue(&mut head, model.users);
     }
-    gen_pads(&mut asm, &model, &p, mode, tc_prologue && model.users < 4);
+    gen_pads(&mut head, &model, &p, mode, tc_prologue && model.users < 4);
     let per_user = model.per_user();
+    let mut units: Vec<Unit> = Vec::new();
+    let mut cur = Unit { asm: Vec::new(), tc: false };
     if per_user > 0 {
-        gen_users_top(&mut asm, &model, &p);
+        gen_users_top(&mut cur.asm, &model, &p);
     }
     for (i, l) in model.layers.iter().enumerate() {
         match l.kind {
             Kind::Dense { .. } => match mode {
-                Mode::Fmac => gen_dense(&mut asm, i, l, &p),
-                Mode::Tc => gen_dense_tc(&mut asm, i, l, &p, model.users),
+                Mode::Fmac => gen_dense(&mut cur.asm, i, l, &p),
+                Mode::Tc => { gen_dense_tc(&mut cur.asm, i, l, &p, model.users); cur.tc = true; }
                 // one chain runs them all
-                Mode::Stream => if i == 0 || !model.layers[i - 1].is_dense() { gen_stream(&mut asm, &p) },
+                Mode::Stream => if i == 0 || !model.layers[i - 1].is_dense() { gen_stream(&mut cur.asm, &p) },
             },
-            Kind::Conv { .. } => gen_conv(&mut asm, i, l, &p),
-            Kind::Pool { .. } => gen_pool(&mut asm, i, l, &p),
+            Kind::Conv { .. } => gen_conv(&mut cur.asm, i, l, &p),
+            Kind::Pool { .. } => gen_pool(&mut cur.asm, i, l, &p),
         }
         if i + 1 == per_user {
-            gen_users_bottom(&mut asm, &model, &p);
+            gen_users_bottom(&mut cur.asm, &model, &p);
+        }
+        let in_user_loop = i + 1 < per_user;
+        let chain_goes_on = mode == Mode::Stream && l.is_dense()
+            && model.layers.get(i + 1).is_some_and(Layer::is_dense);
+        if !in_user_loop && !chain_goes_on {
+            units.push(std::mem::replace(&mut cur, Unit { asm: Vec::new(), tc: false }));
         }
     }
-    gen_epilogue(&mut asm, &model, &p);
+    let mut tail = Vec::new();
+    gen_epilogue(&mut tail, &model, &p);
 
-    let words = word_count(&asm);
-    if words > ROM_WORDS {
-        eprintln!("ERROR: kernel is {} words, instruction memory holds {}", words, ROM_WORDS);
-        std::process::exit(1);
+    let mut whole = vec![title.clone()];
+    whole.extend(head.iter().cloned());
+    for u in &units {
+        whole.extend(u.asm.iter().cloned());
     }
+    whole.extend(tail.iter().cloned());
+    let segments = if word_count(&whole) <= rom_words {
+        vec![whole]
+    } else {
+        split(&title, head, units, tail, rom_words, tc_prologue, model.users)
+            .unwrap_or_else(|e| { eprintln!("ERROR: {}", e); std::process::exit(1) })
+    };
+    let words: Vec<usize> = segments.iter().map(|s| word_count(s)).collect();
 
     fs::create_dir_all("build").unwrap();
     let base = format!("build/{}", model.model_name);
     let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{:02X}\n", b)).collect::<String>();
-    fs::write(format!("{}.asm", base), asm.join("\n") + "\n").unwrap();
+    // segment 0 is NAME.asm, as before; segment k > 0 is NAME.segK.asm
+    for k in 1.. {
+        let stale = format!("{}.seg{}.asm", base, k);
+        if k >= segments.len() && !std::path::Path::new(&stale).exists() { break; }
+        if k >= segments.len() {
+            let _ = fs::remove_file(&stale);
+            let _ = fs::remove_file(format!("{}.seg{}.hex", base, k));
+        }
+    }
+    for (k, s) in segments.iter().enumerate() {
+        let name = if k == 0 { format!("{}.asm", base) } else { format!("{}.seg{}.asm", base, k) };
+        fs::write(name, s.join("\n") + "\n").unwrap();
+    }
     fs::write(format!("{}.data.hex", base), hex(&p.image)).unwrap();
     let weights_file = format!("{}.weights.hex", base);
     if mode == Mode::Stream {
@@ -1129,13 +1249,21 @@ fn main() {
     }
     println!("memory {} / {} bytes  ({} loaded, {} GPU-written)",
              p.total, model.memory_budget_bytes, p.image.len(), p.total - p.image.len());
-    println!("kernel {} / {} words", words, ROM_WORDS);
+    if segments.len() == 1 {
+        println!("kernel {} / {} words", words[0], rom_words);
+    } else {
+        println!("kernel {} segments, {} words (at most {} each): run in turn, data stays in memory",
+                 segments.len(), words.iter().map(|w| w.to_string()).collect::<Vec<_>>().join(" + "), rom_words);
+    }
     for (u, (scores, pred)) in replies.iter().enumerate() {
         let who = if model.users > 1 { format!("user {}: ", u) } else { String::new() };
         println!("{}scores {:?}", who, scores);
         println!("{}pred   {}", who, pred);
     }
     println!("wrote  {}.asm  {}.data.hex  {}.expect.hex", base, base, base);
+    if segments.len() > 1 {
+        println!("       {}.seg1.asm .. {}.seg{}.asm : segments 1..{}", base, base, segments.len() - 1, segments.len() - 1);
+    }
     if mode == Mode::Stream {
         println!("       {} : {} bytes, send_kernel.py --load {:#x} {}", weights_file, p.global.len(), WEIGHTS_AT, weights_file);
     }

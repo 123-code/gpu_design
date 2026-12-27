@@ -566,6 +566,9 @@ Per neuron group: `TMA` the weight tile, `TMA` 4 activations, `TMAWAIT`,
 with `--tc` against the same three-way check as `make fuzz`, with 1 to 4
 users. Of seeds 1-300, 224 match bit for bit and the compiler rejects 76: the
 tensor-core code is larger, and they no longer fit 256 instruction words.
+(Since Dec 2026 such kernels are split into segments that run one after
+another, keeping the activations in memory; see `TO-DO.MD` and
+`make fuzz-deep`.)
 
 The fuzzer found one real problem on the way: the last input block of a
 Linear reads 4 activations even when fewer are real. Those bytes meet zero
@@ -666,7 +669,8 @@ What it does not do:
   fits the board. All three answer 7, 2, 1, 0, which is what the digits are.
 - `make fuzz-stream`: random models, the same three-way check as `make fuzz`,
   with 1 to 4 users and weights at the int4 limits. Of seeds 1-400, 391 match
-  bit for bit and the compiler rejects 9 (over 256 instruction words).
+  bit for bit and the compiler rejected 9 (over 256 instruction words; those
+  now run as segments).
   `fuzz_mlc.py --verilator` does a hundred in half a minute.
 
 ---

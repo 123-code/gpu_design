@@ -7,10 +7,17 @@
 //   vvp sim_mlc +PROG=k.hex +DATA=d.hex +EXPECT=e.hex
 //               +PROG_WORDS=N +DATA_BYTES=N +N_REPLY=N [+MAX_CYCLES=N]
 //               [+WEIGHTS=w.hex +WEIGHT_BYTES=N [+PRELOAD]]
+//               [+SEGS=N +PROG1=k.seg1.hex +PROG1_WORDS=N ...] [+GRID=N]
 //
 // Streams kernel + data image over UART exactly like send_kernel.py, then
 // checks every reply byte against the compiler's bit-exact reference. Used by
 // software/fuzz_mlc.py (differential fuzzing: random model -> compiler -> RTL).
+//
+// A kernel the compiler split into segments (+SEGS > 1) runs the way the host
+// runs it: segment 0 with the data image, then, each time every block of the
+// launch has emitted the marker byte that ends a segment (its number), the
+// next segment in a run frame with no payload, so the data memories keep
+// their activations.
 //
 // The weights of a --stream build go to global address 0x10000 first, in
 // load-only frames. +PRELOAD puts them and the data image into the memories
@@ -63,12 +70,22 @@ module tb;
     reg [7:0]  weights [0:WEIGHTS_MAX-1];
     reg [8*512-1:0] prog_file, data_file, expect_file, weights_file;
     integer prog_words, data_bytes, n_reply, max_cycles, weight_bytes;
+    // segments 1.. of a split kernel, 256 words apart
+    reg [15:0] segw [0:64*256-1];
+    reg [15:0] seg_tmp [0:255];
+    integer seg_words [0:63];
+    integer segs, grid, blocks, k, j;
+    reg [8*512-1:0] seg_file;
+    reg [8*64-1:0] fmt;
+    reg [7:0] marker;
+    reg last_seg = 1'b0;     // the segment that sends the reply is running
     // kernel run time: from launch (GPU enabled) to done, UART transfer excluded
+    // (with segments: their sum)
     integer kcycles = 0;
     always @(posedge clk) if (dut.gpu_enable && !dut.done) kcycles = kcycles + 1;
     // ... and up to the first reply byte: the inference, without waiting for the UART
     integer infer = 0;
-    always @(negedge uart_tx) if (infer == 0) infer = kcycles;
+    always @(negedge uart_tx) if (infer == 0 && last_seg) infer = kcycles;
 
     task uart_send(input [7:0] b);
         integer k;
@@ -134,6 +151,30 @@ module tb;
             end
             $readmemh(weights_file, weights, 0, weight_bytes - 1);
         end
+        if (!$value$plusargs("SEGS=%d", segs)) segs = 1;
+        if (!$value$plusargs("GRID=%d", grid)) grid = 0;
+        blocks = (grid == 0) ? 2 : grid;                // gridDim 0 = one block per core
+        if (segs < 1 || segs > 64) begin
+            $display("RESULT: ERROR - bad SEGS %0d", segs);
+            $finish;
+        end
+        for (k = 1; k < segs; k = k + 1) begin
+            $sformat(fmt, "PROG%0d=%%s", k);
+            if (!$value$plusargs(fmt, seg_file)) begin
+                $display("RESULT: ERROR - missing +PROG%0d", k);
+                $finish;
+            end
+            $sformat(fmt, "PROG%0d_WORDS=%%d", k);
+            if (!$value$plusargs(fmt, j)) j = 0;        // (into a plain variable: Icarus)
+            seg_words[k] = j;
+            if (seg_words[k] < 1 || seg_words[k] > 256) begin
+                $display("RESULT: ERROR - missing or bad +PROG%0d_WORDS", k);
+                $finish;
+            end
+            $readmemh(seg_file, seg_tmp, 0, seg_words[k] - 1);
+            for (j = 0; j < seg_words[k]; j = j + 1) segw[k*256 + j] = seg_tmp[j];
+        end
+        last_seg = (segs == 1);
 
         repeat (64) @(posedge clk);
         if ($test$plusargs("PRELOAD")) begin
@@ -146,12 +187,28 @@ module tb;
         end else
             for (i = 0; i < weight_bytes; i = i + 8192)
                 send_load(i, weight_bytes - i > 8192 ? 8192 : weight_bytes - i);
-        uart_send(prog_words % 256); uart_send(prog_words / 256);
+        uart_send(prog_words % 256); uart_send((prog_words / 256) | (grid << 1));
         uart_send(sent % 256);       uart_send(sent / 256);
         for (i = 0; i < prog_words; i = i + 1) begin
             uart_send(prog[i][7:0]); uart_send(prog[i][15:8]);
         end
         for (i = 0; i < sent; i = i + 1) uart_send(data[i]);
+
+        for (k = 1; k < segs; k = k + 1) begin
+            for (j = 0; j < blocks; j = j + 1) begin    // one marker per block
+                uart_recv(marker);
+                if (marker !== k - 1) begin
+                    $display("RESULT: FAIL segment %0d ended with %02x, expected marker %02x", k - 1, marker, k - 1);
+                    $finish;
+                end
+            end
+            if (k == segs - 1) last_seg = 1'b1;
+            uart_send(seg_words[k] % 256); uart_send((seg_words[k] / 256) | (grid << 1));
+            uart_send(8'd0); uart_send(8'd0);          // no payload: memory keeps the activations
+            for (j = 0; j < seg_words[k]; j = j + 1) begin
+                uart_send(segw[k*256 + j][7:0]); uart_send(segw[k*256 + j][15:8]);
+            end
+        end
 
         for (i = 0; i < n_reply; i = i + 1) uart_recv(got[i]);
 
