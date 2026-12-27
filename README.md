@@ -254,7 +254,7 @@ make build-oss        # oss_build/tiny_gpu_oss.fs
 make flash-oss        # SRAM. Gone on power cycle.
 ```
 
-The largest configuration used for inference is 2 cores × 1 warp × 9 lanes, 18 ALU lanes, about 78% of the LUTs, timing closed around 140 MHz.
+The largest configuration used for inference is 2 cores × 1 warp × 9 lanes, 18 ALU lanes, about 78% of the LUTs, timing closed around 140 MHz by nextpnr's report, which leaves most paths out (`oss_build/sta.py`): the real limit is lower.
 
 ```bash
 make build-oss-max    # oss_build/tiny_gpu_max18.fs
@@ -290,7 +290,7 @@ Vendor place-and-route for the smaller configuration, from `impl/pnr/tiny_gpu.rp
 | DSP | 4× MULT9X9 + 5× MULTADDALU18X18 | | |
 | I/O | 9 | 66 | 14% |
 
-The design is clocked at 81 MHz, the 27 MHz crystal multiplied by 3. The 18-lane configuration closes timing around 140 MHz and uses about 78% of the LUTs.
+The design is clocked at 81 MHz, the 27 MHz crystal multiplied by 3. The 18-lane configuration closes timing around 140 MHz by nextpnr's report, which leaves most paths out (`oss_build/sta.py`), and uses about 78% of the LUTs.
 
 ## Repository
 

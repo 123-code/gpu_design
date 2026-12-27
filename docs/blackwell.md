@@ -771,7 +771,8 @@ What this does not show:
 ## Board fit
 
 `oss_build/build_board.sh` synthesizes, places and routes one configuration
-for the GW2AR-18 and prints nextpnr's utilisation and Fmax. It has two ready:
+for the GW2AR-18 and prints nextpnr's utilisation, nextpnr's Fmax and the
+Fmax of every path (`oss_build/sta.py`, below). It has two ready:
 
 - **Default board**: 2 cores x 1 warp x 4 lanes; the tensor core with the int8
   kinds only (`TC_KINDS` s8 + u8, the ones `graph_compiler --tc` uses), TMA,
@@ -792,11 +793,25 @@ Any other configuration is a list of `chparam` settings for `top`, e.g.
 | BSRAM | 13 (28%) | 16 (34%) | 46 |
 | RAM16SDP4 | 112 (17%) | 336 (51%) | 648 |
 | MULT18X18 / MULT9X9 | 8 / 28 | 4 / 52 | 48 / 96 |
-| sys_clk Fmax, 54 MHz needed | 113.15 MHz | 101.93 MHz | |
+| sys_clk Fmax as nextpnr reports it | 113.15 MHz | 101.93 MHz | 54 MHz needed |
+| every path, slow / typical corner (`oss_build/sta.py`) | 53.0 / 56.0 MHz | 52.9 / 57.0 MHz | |
+| the same if a multiplier takes 4 ns (an assumption) | 48.9 / 51.2 MHz | 52.9 / 57.0 MHz | |
 
-Both make timing inside the chip with room to spare. nextpnr does not check
-the paths to the SDRAM's own pins. Reads are the tight ones: the clock's way
-out, the SDRAM's access time and the data's way back share half a cycle, 9 ns.
+**Neither has room to spare at 54 MHz.** nextpnr's figure leaves most paths
+out: its timer does not follow paths through 1-3 input LUTs, out of block RAM
+or through a multiplier, though its own SDF file has their delays (on a chain
+of LUTs and wide multiplexers between two flops it reports "no interior timing
+paths found"). `oss_build/sta.py` walks the routed netlist with those same
+delays, takes what the SDF leaves out from apycula's chip database, and counts
+every path. Both boards are then at the edge of 54 MHz: about 2% short at the
+slow corner, 4-5% over at the typical one. Neither tool has Gowin's timing for
+the multipliers; the table shows what one guess does. The streaming board's
+slowest path does not depend on it: it is the cores' fetch loop (instruction
+RAM out, 2.26 ns, decode, schedule, next address, back into the RAM).
+
+Not checked by either: the paths to the SDRAM's own pins. Reads are the tight
+ones: the clock's way out, the SDRAM's access time and the data's way back
+share half a cycle, 9 ns.
 
 Everything on (2 x 9 lanes, all MMA kinds, L1s, SDRAM, link, streaming) needs
 37,973 LUT4, 1.8x the chip. Each module on its own (yosys 0.71, no wide-LUT muxes):

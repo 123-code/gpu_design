@@ -128,8 +128,11 @@ the simulated chip (`make sim-llm`). Next:
    hardware yet. The streaming board is the other candidate, and the only one
    that tests the SDRAM: `PACK=1 bash oss_build/build_board.sh stream`, then
    `make run-users`.
-2. **SDRAM pin timing.** Inside the chip both boards make 54 MHz easily, but
-   nextpnr does not check the SDRAM's pins, and reads have only half a cycle
+2. **Timing.** Inside the chip both boards are at the edge of 54 MHz once every
+   path is counted (`oss_build/sta.py`; nextpnr's own Fmax leaves most out):
+   about 2% short at the slow corner, 4-5% over at the typical one. The
+   streaming board's slowest path is the cores' fetch loop. And nobody checks
+   the SDRAM's pins: reads have only half a cycle
    for the clock's way out (`~sys_clk`, through the fabric), the SDRAM's access
    time and the data's way back. If the board reads wrong words where the
    simulation is right, start here: drive `O_sdram_clk` from the system PLL's

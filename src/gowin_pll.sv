@@ -29,6 +29,9 @@ module gowin_pll (
     // 27x5 = 135 MHz BOTH pass static timing but produce garbage / no UART on real
     // HW (this device's rPLL is fragile above 81 — see memory/pll-54mhz-bringup.md).
     // Stay at 81; ops/s is raised via the scheduler FSM trim instead, not the clock.
+    // (Dec 2026: nextpnr's static timing leaves most paths of this design out,
+    // see oss_build/sta.py, so "pass static timing" did not mean they met it.
+    // The failures at 108 and 135 MHz may be timing, not the PLL.)
     rPLL #(
         .FCLKIN("27"),
         .IDIV_SEL(0),          // input divider  /1
