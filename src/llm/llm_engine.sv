@@ -350,6 +350,11 @@ module llm_engine (
     reg [12:0] mat_rows;                 // rows in the matrix
     reg [6:0]  mat_rw;                   // words per row
     reg [6:0]  mat_rwm1;                 // and one fewer
+    // the SDRAM's words, registered at the engine's edge: the controller's capture registers sit by
+    // the pins, the stream's logic across the chip (a stream ends a cycle later: a cycle a stream)
+    reg        rv;
+    reg [31:0] rdw;
+    always @(posedge clk) begin rv <= rd_valid && !reset; rdw <= rd_data; end
     reg        mw_in_m;                  // in a chunk's multipliers
     reg [8:0]  mw_m;                     // ... word
     reg [8:0]  mw_mlen;
@@ -364,7 +369,7 @@ module llm_engine (
     reg [31:0] hw_d;
     reg [2:0]  hw_n;
     always @(posedge clk) begin
-        hw_v <= rd_valid && !rd_go && !reset; hw_d <= rd_data; hw_n <= sr_n[2:0];
+        hw_v <= rv && !rd_go && !reset; hw_d <= rdw; hw_n <= sr_n[2:0];
         hw_hdr <= sr_oh[SR_HDR]; hw_fhdr <= sr_oh[SR_FHDR]; hw_kg <= sr_oh[SR_KG]; hw_plen <= sr_oh[SR_PLEN];
         hw_vs <= sr_oh[SR_K] && cw_j == 2; hw_vs1 <= cw_t[0];
         hw_k0 <= sr_oh[SR_K] && cw_j == 0; hw_k1 <= sr_oh[SR_K] && cw_j == 1;
@@ -425,12 +430,12 @@ module llm_engine (
     reg [31:0] d0_word;
     // loaded every cycle: d0_v, and ms_we, say when they hold a word
     always @(posedge clk) begin
-        d0_word <= rd_data; d0_w <= mw_w; d0_row <= mw_row;
+        d0_word <= rdw; d0_w <= mw_w; d0_row <= mw_row;
         d0_t <= cw_t; d0_j <= sr_oh[SR_K] ? cw_j - 6'd3 : cw_j; d0_h <= sr_h; d0_ks <= sr_ks[8 * sr_h +: 8];
         d0_first <= sr_oh[SR_K] ? (sr_c == 0) : sr_oh[SR_V] ? (cw_t == 0) : (mw_w == 0);
-        ckq_wdata <= rd_data; ckq_waddr <= sr_oh[SR_G] ? {1'b1, sr_n[8:1]} : sr_n[8:0];
+        ckq_wdata <= rdw; ckq_waddr <= sr_oh[SR_G] ? {1'b1, sr_n[8:1]} : sr_n[8:0];
         d0_last <= (sr_oh[SR_K] || sr_oh[SR_V]) ? (sr_c == 5) : (mw_w == mat_rwm1);
-        ms_waddr <= {mw_row[10], mw_m[7:0]}; ms_wdata <= rd_data;
+        ms_waddr <= {mw_row[10], mw_m[7:0]}; ms_wdata <= rdw;
     end
     reg [7:0]  d0_t;
     reg [5:0]  d0_j;
@@ -452,7 +457,7 @@ module llm_engine (
             mw_in_m <= 1'b1; mw_m <= 0; mw_row <= 0; mw_w <= 0;
             mw_crow <= mt_crow0; mw_mlen <= mt_mlen0; mw_rem <= mt_rem0;
             cw_t <= 0; cw_j <= 0; sr_h <= 0; sr_c <= 0;
-        end else if (rd_valid) begin
+        end else if (rv) begin
             sr_n <= sr_n + 19'd1;
             // (the headers, kv gains and prompt lengths: below, a cycle late)
             // 16-bit gains: word k (gains 2k, 2k+1) to A (k even) or B (k odd), at 256 + k/2
@@ -461,21 +466,21 @@ module llm_engine (
             end
             if (sr_oh[SR_CK]) cka_we <= 1'b1;
             if (sr_oh[SR_CQ]) ckb_we <= 1'b1;
-            if (sr_oh[SR_ROT]) rot[sr_n[4:0]] <= {rd_data[27:16], rd_data[11:0]};
-            if (sr_oh[SR_PROMPT]) sr_prompt_row <= sr_prompt_half[0] ? rd_data[28:16] : rd_data[12:0];
+            if (sr_oh[SR_ROT]) rot[sr_n[4:0]] <= {rdw[27:16], rdw[11:0]};
+            if (sr_oh[SR_PROMPT]) sr_prompt_row <= sr_prompt_half[0] ? rdw[28:16] : rdw[12:0];
             // (SR_EMBM's byte, the input word's multiplier: a cycle late, below)
             if (sr_oh[SR_EMB]) begin
-                if (!sr_emb8) begin ebuf_we <= 1'b1; ebuf_waddr <= sr_n[6:0]; ebuf_wdata <= rd_data; end
+                if (!sr_emb8) begin ebuf_we <= 1'b1; ebuf_waddr <= sr_n[6:0]; ebuf_wdata <= rdw; end
                 else if (!sr_n[0]) begin
                     // a pair's low nibbles; the last pair's bytes 4..7 go now
-                    sr_lo <= rd_data;
+                    sr_lo <= rdw;
                     if (sr_n != 0) begin ebuf_we <= 1'b1; ebuf_waddr <= sr_n[6:0] - 7'd1; ebuf_wdata <= sr_hi4; end
                 end else begin
                     // its high nibbles: bytes 0..3 now, 4..7 with the next word
                     ebuf_we <= 1'b1; ebuf_waddr <= sr_n[6:0] - 7'd1;
                     for (int k = 0; k < 4; k = k + 1) begin
-                        ebuf_wdata[8 * k +: 8] <= {rd_data[4 * k +: 4], sr_lo[4 * k +: 4]};
-                        sr_hi4[8 * k +: 8] <= {rd_data[16 + 4 * k +: 4], sr_lo[16 + 4 * k +: 4]};
+                        ebuf_wdata[8 * k +: 8] <= {rdw[4 * k +: 4], sr_lo[4 * k +: 4]};
+                        sr_hi4[8 * k +: 8] <= {rdw[16 + 4 * k +: 4], sr_lo[16 + 4 * k +: 4]};
                     end
                     if (sr_n + 19'd1 == sr_len) sr_flush <= 1'b1;
                 end
@@ -566,6 +571,10 @@ module llm_engine (
     reg  [NDSP * 8 * 9 - 1:0] x2_df;
     reg signed [7:0] xs2 [0:U-1][0:7];
     wire       d1_lo8 = dp_int8 && !d1_w[0];
+    // the softmax weight of d1's head, selected at d0 (a2b_q holds d0's position's 6 heads)
+    wire [63:0] a2b_pad = {16'd0, a2b_q};
+    reg  [7:0]  a2b_sel;
+    always @(posedge clk) a2b_sel <= a2b_pad[8 * d0_h +: 8];
     always @(posedge clk) begin
         d2_v <= d1_v && !reset;
         d2_first <= d1_first; d2_last <= d1_last; d2_row <= d1_row; d2_t <= d1_t; d2_j <= d1_j; d2_ks <= d1_ks;
@@ -581,7 +590,7 @@ module llm_engine (
             w2_df[9 * j +: 9] = {{4{d1_lo8 ? 1'b0 : d1_word[4 * j + 3]}}, d1_lo8 ? 1'b0 : d1_word[4 * j + 3], d1_word[4 * j +: 4]};
             if (dp_kind == K_SC) x2_df[9 * j +: 9] = {qb_q[8 * j + 7], qb_q[8 * j +: 8]};
             else if (dp_kind == K_OUT) begin
-                for (int k = 0; k < 6; k = k + 1) if (d1_h == k) x2_df[9 * j +: 9] = {1'b0, a2b_q[8 * k +: 8]};
+                x2_df[9 * j +: 9] = {1'b0, a2b_sel};
             end else x2_df[9 * j +: 9] = {xb_q[0][8 * j + 7], xb_q[0][8 * j +: 8]};
             for (int i = 1; i < NDSP; i = i + 1) x2_df[9 * (8 * i + j) +: 9] = {xb_q[i][8 * j + 7], xb_q[i][8 * j +: 8]};
         end
@@ -680,6 +689,10 @@ module llm_engine (
     reg [5:0]  d4_j;
     reg [7:0]  d4_ks;
     reg [191:0] vacc_new;                // VACC[j] + user 0's 8 products, written at stage 4
+    // VACC[j] as read (at d3; a row's word j is 36 words after the last row's, written at d4), or 0
+    // for the first row: a register, so the add starts at a flop and not at the memory
+    reg [191:0] scb_qr;
+    always @(posedge clk) scb_qr <= d3_first ? 192'd0 : scb_q[191:0];
     always @(posedge clk) begin
         d4_v <= d3s_v && !reset;
         d4_first <= d3s_first; d4_last <= d3s_last; d4_row <= d3s_row; d4_t <= d3s_t; d4_j <= d3s_j; d4_ks <= d3s_ks;
@@ -690,7 +703,7 @@ module llm_engine (
         end
         for (int i = NDSP; i < U; i = i + 1) begin ev4[i] <= ev3s[i]; od4[i] <= od3s[i]; end
         for (int j = 0; j < 8; j = j + 1)
-            vacc_new[24 * j +: 24] <= (d3s_first ? 24'sd0 : $signed(scb_q[24 * j +: 24])) + p3s0[j];
+            vacc_new[24 * j +: 24] <= $signed(scb_qr[24 * j +: 24]) + p3s0[j];
     end
     // stage 4: the word's sum, and the row's running sum
     reg signed [26:0] acc [0:U-1];
@@ -992,6 +1005,10 @@ module llm_engine (
         end
         // Q4 -> Q5: write back what came from the products
         q5_tb <= 1'b0; q5_hj <= 1'b0; q5_xb <= 1'b0;
+        // Q5's fields, loaded every cycle (used only with their flags)
+        q5_xb_u <= q4_u; q5_xb_a <= 8'd128 + pp_row[10:4]; q5_xb_be <= 8'd1 << pp_row[3:1]; q5_silu <= silu_b;
+        q5_waddr <= {pp_buf, 7'd0} + q4_u * 12 + pp_ch[5:2]; q5_in <= {rot_o, rot_e, gb[q4_u]};
+        q5_hj_kind <= pp_blk; q5_hj_head <= pp_h;
         if (q4_v) begin
             case (pp_mode)
                 P_QKV: if (pp_blk != 1 && !pp_ch[0]) pecs[q4_u] <= {q3_rot[1], q3_rot[0]};
@@ -1000,19 +1017,14 @@ module llm_engine (
                     else begin
                         // the group of 4 is complete: its H4 at Q5, into TB
                         q5_tb <= 1'b1;
-                        q5_waddr <= {pp_buf, 7'd0} + q4_u * 12 + pp_ch[5:2];
-                        q5_in <= {rot_o, rot_e, gb[q4_u]};
                     end
                 end
-                P_W13: if (pp_row[0]) begin                  // the byte into XB at Q5
-                    q5_xb <= 1'b1; q5_xb_u <= q4_u; q5_xb_a <= 8'd128 + pp_row[10:4];
-                    q5_xb_be <= 8'd1 << pp_row[3:1]; q5_silu <= silu_b;
-                end
+                P_W13: if (pp_row[0]) q5_xb <= 1'b1;         // the byte into XB at Q5
                 default: ;
             endcase
             // the head's last channel, after the last user: its job (at Q5, with the last TB word)
             if (pp_mode == P_QKV && pp_ch == 47 && q4_u == U - 1) begin
-                q5_hj <= 1'b1; q5_hj_kind <= pp_blk; q5_hj_head <= pp_h;
+                q5_hj <= 1'b1;
             end
         end
         if (q5_tb) begin
@@ -1128,8 +1140,9 @@ module llm_engine (
     wire signed [28:0] hj_p29 = s2_prod[28:0];                    // khb or vhb (16) times the reciprocal (13)
     wire signed [28:0] hj_t = (hj_p29 >>> 7) >>> (hj_e + 6'sd4);
     reg  signed [21:0] s3_t;                                      // quant: shifted, rounded next
-    reg        s3_q;
-    reg [5:0]  s3_qi;
+    reg        s3_q, s4_q;
+    reg [5:0]  s3_qi, s4_qi;
+    reg [3:0]  s4_n;
     wire signed [21:0] hj_r = (s3_t + 22'sd1) >>> 1;
     wire signed [47:0] hj_nc = sat_tc(hj_r, 3);
     wire [3:0]  hj_n = hj_nc[3:0];
@@ -1149,7 +1162,7 @@ module llm_engine (
     // HJ_NEXT: the pipeline has drained (a cycle late, and only once HJ_NEXT has lasted a cycle)
     reg hj_drained;
     always @(posedge clk)
-        hj_drained <= hj_state == HJ_NEXT && !(s0_v || s0b_v || s0c_v || s1_v || s1r_v || s1s_v || s2_v || s3_v || s3_q || s3_kv);
+        hj_drained <= hj_state == HJ_NEXT && !(s0_v || s0b_v || s0c_v || s1_v || s1r_v || s1s_v || s2_v || s3_v || s3_q || s4_q || s3_kv);
     // the scale byte's place and value, and the packed keys' or values' row, from the job's registers
     reg [9:0]  kvw_sc_addr, kvw_nb_base;
     reg [3:0]  kvw_sc_be;
@@ -1165,7 +1178,7 @@ module llm_engine (
         kvw_we <= 1'b0; qb_we <= 1'b0; khb_we <= 1'b0;
         s1_v <= 1'b0; s0_v <= 1'b0;
         if (reset) begin
-            hj_state <= HJ_IDLE; s0c_v <= 1'b0; s1r_v <= 1'b0; s1s_v <= 1'b0; s2_v <= 1'b0; s3_v <= 1'b0; s0b_v <= 1'b0; s3_q <= 1'b0; hj_quant_done <= 1'b0; sc_busy <= 1'b0;
+            hj_state <= HJ_IDLE; s0c_v <= 1'b0; s1r_v <= 1'b0; s1s_v <= 1'b0; s2_v <= 1'b0; s3_v <= 1'b0; s0b_v <= 1'b0; s3_q <= 1'b0; s4_q <= 1'b0; hj_quant_done <= 1'b0; sc_busy <= 1'b0;
             sc_ld <= 1'b0; s3_kv <= 1'b0; hj_a <= 0;
         end else begin
             if (hj_req && hj_state != HJ_IDLE) $display("llm_engine: a head job came while one was running");
@@ -1271,12 +1284,14 @@ module llm_engine (
             // the keys' largest magnitude, a stage after the key (HJ_NEXT waits for s3_v)
             s3_kv <= s2_v && s2_sum_mode && hj_kind == 2'd0; s3_kabs <= hj_kabs;
             if (s3_kv && s3_kabs > hj_amax) hj_amax <= s3_kabs;
-            if (s3_q) begin
-                for (int k = 0; k < 8; k = k + 1) if (s3_qi[2:0] == k) hj_pack[4 * k +: 4] <= hj_n;
-                if (s3_qi[2:0] == 3'd7) begin
+            // s3 -> s4: the nibble, rounded and clipped; at s4, packed 8 to a word
+            s4_q <= s3_q; s4_qi <= s3_qi; s4_n <= hj_n;
+            if (s4_q) begin
+                for (int k = 0; k < 8; k = k + 1) if (s4_qi[2:0] == k) hj_pack[4 * k +: 4] <= s4_n;
+                if (s4_qi[2:0] == 3'd7) begin
                     kvw_we <= 1'b1; kvw_be <= 4'b1111;
-                    kvw_waddr <= kvw_nb_base + s3_qi[5:3];
-                    kvw_wdata <= {hj_n, hj_pack[27:0]};
+                    kvw_waddr <= kvw_nb_base + s4_qi[5:3];
+                    kvw_wdata <= {s4_n, hj_pack[27:0]};
                 end
             end
         end
@@ -1885,8 +1900,8 @@ module llm_engine (
         res_raddr  = (nu_state == 3'd3) ? res_nu_a : res_pp_a;
         // DP-side reads
         qb_raddr   = au_u * 36 + d0_j;
-        scb_raddr  = ao_busy ? {2'b0, ao_j} : (dp_kind == K_OUT) ? {2'b0, d3_j} : sm_t[7:0];
-        a2b_raddr  = d0_t;
+        scb_raddr  = ao_busy ? {2'b0, ao_j} : (dp_kind == K_OUT) ? {2'b0, d2_j} : sm_t[7:0];   // (VACC: at d3, scb_qr at d3s)
+        a2b_raddr  = cw_t;               // (d0_t's next value: a2b_q is at d0, a2b_sel at d1)
     end
 
     // ------------------------------------------------------------------
