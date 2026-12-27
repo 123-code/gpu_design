@@ -117,7 +117,9 @@ feature switches + `oss_build/build_board.sh` with a board subset that places
 and routes; optional SDRAM/link ports (`src/gpu_link.cst`); the host CPU on
 block RAM; `graph_compiler --tc`; pipelined issue (RUN); weight streaming
 (`SMV`, `graph_compiler --stream`), all 8 MB of global memory, 1 to 4 users
-per run, and a second board subset around them (Dec 2026). Next:
+per run, and a second board subset around them (Dec 2026); kernels split
+into segments when they outgrow the instruction memory, and users spread over
+both cores (Dec 2026, see docs/blackwell.md "Both cores"). Next:
 
 1. **Flash the board subset and run it.** `PACK=1 bash oss_build/build_board.sh`
    (see docs/blackwell.md "Board fit" for its numbers and timing), then
@@ -140,6 +142,12 @@ per run, and a second board subset around them (Dec 2026). Next:
    for --tc; the hardware and reference model already support them.
 5. **Warp interleaving in RUN.** Issue from another ready warp instead of
    bubbling on a dependency or a taken branch, with a scoreboard.
+6. **One user over both cores.** The cores now split the users, which does
+   nothing for a single one. Splitting each layer's outputs instead needs the
+   halves exchanged before the next layer: a cluster launch, each core storing
+   its half into the peer's shared memory (DSMEM) and a CBAR, then copying it
+   into its data memory. Worth it for big layers; the exchange costs a few
+   hundred cycles per layer.
 
 Gotchas from this round:
 

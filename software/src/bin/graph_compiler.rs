@@ -30,13 +30,19 @@
 // Segments. A kernel longer than the 256-word instruction memory is cut at
 // layer boundaries into segments, NAME.asm then NAME.seg1.asm ..., that the
 // host launches one after another, with the data image only in the first; see
-// split() below. --rom-words N splits as if the memory held N words (tests).
+// split_segments() below. --rom-words N splits as if the memory held N words (tests).
 //
-// Several users. If the input tensor holds 2, 3 or 4 times as many values as
+// Several users. If the input tensor holds 2 to 8 times as many values as
 // its shape says, they are that many separate inputs, back to back. Every
 // weight is then read once and used for all of them: --tc multiplies a weight
 // tile by one column of activations per user, --stream feeds each word off the
 // SDRAM to all users at once. The reply is one frame per user, in order.
+//
+// Two cores. The launch runs one block on each core, and both data memories
+// get the same image. Where it pays, core 1 serves the second half of the
+// users (see choose_cores): it copies their inputs over core 0's, then runs the
+// same program on them, and its frames follow core 0's on the wire. Otherwise
+// core 1 stops at once rather than compute core 0's answer a second time.
 
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -56,6 +62,15 @@ const WEIGHTS_AT: usize = 1 << 16;
 /// Shared-memory halfword that keeps the user number while the layers that run
 /// once per user have every register.
 const USER_AT: usize = 32;
+/// ... and the one that keeps where this block's reply frames end, when the
+/// two cores serve different numbers of users.
+const END_AT: usize = 34;
+/// A two-core build puts the inputs here, past the memory-mapped UART at 63:
+/// core 1 writes over them, and a store to 63 would go out on the wire.
+const SPLIT_AT: usize = 64;
+/// Bytes between core 0's inputs and core 1's: the copy may run up to
+/// blockDim - 1 bytes past the end (every lane loops the same number of times).
+const SPLIT_GAP: usize = 32;
 
 /// What runs the Linear layers.
 #[derive(Clone, Copy, PartialEq)]
@@ -116,6 +131,7 @@ struct Graph {
 
 // ---- lowered model (what codegen consumes) -------------------------------
 
+#[derive(Clone)]
 enum Kind {
     /// Linear (+ Relu). Row-major: weights[m*in_f + k] is output m's weight on input k.
     Dense { in_f: usize, out_f: usize, shift: u32, weights: Vec<i32> },
@@ -126,6 +142,7 @@ enum Kind {
     Pool { c: usize, h: usize, w: usize, k: usize },
 }
 
+#[derive(Clone)]
 struct Layer {
     name: String,
     kind: Kind,
@@ -150,6 +167,7 @@ impl Layer {
     }
 }
 
+#[derive(Clone)]
 struct Model {
     model_name: String,
     memory_budget_bytes: usize,
@@ -193,9 +211,9 @@ fn lower(g: Graph) -> Result<Model, String> {
         .collect::<Result<_, _>>()?;
     let one: usize = x0t.shape.iter().product();
     let users = if one > 0 { input.len() / one } else { 0 };
-    if !(1..=MAX_USERS).contains(&users) || users * one != input.len() {
+    if !(1..=2 * MAX_USERS).contains(&users) || users * one != input.len() {
         return Err(format!("input {}: {} data bytes are not 1 to {} inputs of shape {:?}",
-                           x0, input.len(), MAX_USERS, x0t.shape));
+                           x0, input.len(), 2 * MAX_USERS, x0t.shape));
     }
 
     let mut layers = Vec::new();
@@ -322,6 +340,37 @@ struct Plan {
     desc: usize,
     n_desc: usize,
     global: Vec<u8>,
+    /// Where the input region starts (0, or SPLIT_AT in a two-core build),
+    /// its length, and where core 1's users' inputs start (two-core builds).
+    in_at: usize,
+    in_bytes: usize,
+    b_at: usize,
+}
+
+/// Core 1's share of a two-core build: its users' inputs, padded with zero
+/// users to as many as core 0 has (it runs the same program).
+struct Split {
+    input: Vec<u8>,
+}
+
+/// How many users each core serves, (core 0, core 1). Both run one program,
+/// so core 0 never has fewer. A second core pays when one alone cannot hold
+/// the users (more than 4, or more than 1 with FMAC loops), and when the model
+/// starts with Conv / MaxPool layers, which run once per user. It does not
+/// for --stream (the cores share one engine, so each weight would be read
+/// twice) or for a tensor-core model of Linears alone (one pass already serves
+/// up to 4 users).
+fn choose_cores(m: &Model, mode: Mode) -> Result<(usize, usize), String> {
+    let u = m.users;
+    let per_user_first = !m.layers.first().is_some_and(Layer::is_dense);
+    match mode {
+        Mode::Stream if u > MAX_USERS => Err(format!(
+            "{} inputs: --stream serves at most {} (the two cores share one streaming engine)", u, MAX_USERS)),
+        Mode::Stream => Ok((u, 0)),
+        _ if u == 1 => Ok((1, 0)),
+        _ if u > MAX_USERS || mode == Mode::Fmac || per_user_first => Ok(((u + 1) / 2, u / 2)),
+        _ => Ok((u, 0)),
+    }
 }
 
 /// Bytes a layer's output buffer occupies. A tensor-core Linear writes whole
@@ -385,21 +434,34 @@ fn stream_layer(l: &Layer, users: usize, x: usize, x_stride: usize, y: usize,
     }
 }
 
-fn plan(m: &Model, mode: Mode) -> Result<Plan, String> {
+fn plan(m: &Model, mode: Mode, split: Option<&Split>) -> Result<Plan, String> {
     let (n, users, k) = (m.layers.len(), m.users, m.per_user());
     let mut image: Vec<u8> = Vec::new();
     let mut w = Vec::new();
 
     // Everything the host has to supply goes first, contiguously from address 0,
     // because the DMA writes the payload sequentially starting there.
-    if mode == Mode::Tc && users > 1 && k == 0 {
-        // read straight off the image by the tensor core: interleave it here
-        image.resize(slots(users, m.in_len()), 0);
-        for (j, &v) in m.input.iter().enumerate() {
-            image[slot(users, j / m.in_len(), j % m.in_len())] = v;
+    let lay = |input: &[u8]| -> Vec<u8> {
+        if mode == Mode::Tc && users > 1 && k == 0 {
+            // read straight off the image by the tensor core: interleave it here
+            let mut v = vec![0; slots(users, m.in_len())];
+            for (j, &x) in input.iter().enumerate() {
+                v[slot(users, j / m.in_len(), j % m.in_len())] = x;
+            }
+            v
+        } else {
+            input.to_vec()
         }
-    } else {
-        image.extend_from_slice(&m.input);
+    };
+    let in_at = if split.is_some() { SPLIT_AT } else { 0 };
+    image.resize(in_at, 0);
+    image.extend(lay(&m.input));
+    let in_bytes = image.len() - in_at;
+    let mut b_at = 0;
+    if let Some(s) = split {
+        image.resize(image.len() + SPLIT_GAP, 0);
+        b_at = image.len();
+        image.extend(lay(&s.input));
     }
     for l in &m.layers {
         w.push(image.len());
@@ -452,6 +514,10 @@ fn plan(m: &Model, mode: Mode) -> Result<Plan, String> {
     // the image and cost nothing on the wire.
     let mut cursor = image.len();
     let mut written = Vec::new();
+    if split.is_some() {
+        // core 1 copies its users' inputs over these (and a little past them)
+        written.push(("block 1's copy of its users' inputs".to_string(), in_at, in_at + in_bytes + SPLIT_GAP));
+    }
     let mut alloc = |name: String, len: usize| {
         // a store to MMIO_TX is the UART, not memory: never place a GPU-written buffer over it
         if (cursor..cursor + len).contains(&MMIO_TX) {
@@ -464,7 +530,7 @@ fn plan(m: &Model, mode: Mode) -> Result<Plan, String> {
     };
     // Layers that run once per user find that user's input, and leave their
     // result, in the same place every time; copies on either side sort it out.
-    let mut xin = vec![if k > 0 { alloc("one user's input".into(), m.in_len()) } else { 0 }];
+    let mut xin = vec![if k > 0 { alloc("one user's input".into(), m.in_len()) } else { in_at }];
     let mut xout = Vec::new();
     for (i, l) in m.layers.iter().enumerate() {
         let at = alloc(format!("layer {} output", l.name), buf_len(l, mode, users) + pad(m, i, mode));
@@ -489,7 +555,7 @@ fn plan(m: &Model, mode: Mode) -> Result<Plan, String> {
             return Err(format!("out of global memory: {} bytes of weights from address {}", global.len(), WEIGHTS_AT));
         }
     }
-    Ok(Plan { xin, xout, w, image, written, total: cursor, desc, n_desc, global })
+    Ok(Plan { xin, xout, w, image, written, total: cursor, desc, n_desc, global, in_at, in_bytes, b_at })
 }
 
 /// Reject anything the hardware would execute incorrectly, instead of emitting
@@ -502,7 +568,7 @@ fn check(m: &Model, p: &Plan, mode: Mode) -> Result<(), String> {
         ));
     }
     if m.users > 1 && mode == Mode::Fmac && m.layers.iter().any(Layer::is_dense) {
-        return Err(format!("{} inputs: FMAC loops run a Linear for one user at a time, use --tc or --stream", m.users));
+        return Err(format!("{} inputs on a core: FMAC loops run a Linear for one user at a time (2 users over both cores), use --tc or --stream", m.users));
     }
     for (name, lo, hi) in &p.written {
         // A store to address 63 goes to the UART instead of memory, so no buffer the
@@ -728,6 +794,7 @@ fn gen_users_top(asm: &mut Vec<String>, m: &Model, p: &Plan) {
     asm.push("    STS  R0, [R1]".into());
     asm.push(lit(2, n));
     asm.push("    MUL  R2, R2, R0".into());
+    bump(asm, 2, p.in_at, 3);
     asm.push(lit(3, p.xin[0]));
     asm.push(lit(4, p.xin[0] + n));
     asm.push("Luser_in:".into());
@@ -887,11 +954,11 @@ fn gen_pool(asm: &mut Vec<String>, i: usize, l: &Layer, p: &Plan) {
 /// Emit every score of the last layer, then the argmax, as [len][scores][pred].
 /// Emitting the scores (not just the prediction) is what makes the result
 /// checkable: a wrong weight changes a score, whereas argmax hides it.
-fn gen_epilogue(asm: &mut Vec<String>, m: &Model, p: &Plan) {
+fn gen_epilogue(asm: &mut Vec<String>, m: &Model, p: &Plan, core1_users: Option<usize>) {
     let last = m.layers.len() - 1;
     let (xl, n) = (p.xin[last + 1], m.layers[last].out_len());
     if m.users > 1 {
-        return gen_epilogue_users(asm, m.users, xl, n);
+        return gen_epilogue_users(asm, m.users, xl, n, core1_users);
     }
 
     asm.push("// ---- emit [len][scores...][argmax] ----".into());
@@ -925,11 +992,24 @@ fn gen_epilogue(asm: &mut Vec<String>, m: &Model, p: &Plan) {
 /// The same frame for each user in turn, off interleaved scores.
 ///   R0 this user's first score    R1 scores per user    R2 the UART
 ///   R3 scratch   R4 best score   R5 best index   R6 index   R7 scratch / score
-fn gen_epilogue_users(asm: &mut Vec<String>, users: usize, xl: usize, n: usize) {
+fn gen_epilogue_users(asm: &mut Vec<String>, users: usize, xl: usize, n: usize, core1: Option<usize>) {
     asm.push(format!("// ---- for each of {} users: emit [len][scores...][argmax] ----", users));
     asm.push(lit(2, MMIO_TX));
     asm.push(lit(1, n));
     asm.push(lit(0, xl));
+    if let Some(u1) = core1 {
+        // block 1's last users are padding: where its frames end goes to shared memory
+        asm.push(format!("// block 1 serves {} of them: its frames end sooner", u1));
+        asm.push(lit(7, xl + 4 * users));
+        asm.push("    BID  R3".into());
+        asm.push("    MOV  R4, #0".into());
+        asm.push("    CMP  R3, R4".into());
+        asm.push("    BRz  Lframes".into());
+        asm.push(lit(7, xl + 4 * u1));
+        asm.push("Lframes:".into());
+        asm.push(format!("    MOV  R3, #{}", END_AT));
+        asm.push("    STS  R7, [R3]".into());
+    }
     asm.push("Lframe:".into());
     asm.push("    ADDI R7, R1, #1".into());
     asm.push("    STR  R7, [R2]".into());           // frame length
@@ -957,11 +1037,69 @@ fn gen_epilogue_users(asm: &mut Vec<String>, users: usize, xl: usize, n: usize) 
     asm.push("Lemit_done:".into());
     asm.push("    STR  R5, [R2]".into());           // the prediction
     asm.push("    ADDI R0, R0, #4".into());
-    asm.push(lit(7, xl + 4 * users));
+    if core1.is_some() {
+        asm.push(format!("    MOV  R7, #{}", END_AT));
+        asm.push("    LDS  R7, [R7]".into());
+    } else {
+        asm.push(lit(7, xl + 4 * users));
+    }
     asm.push("    CMP  R0, R7".into());
     asm.push("    BRn  Lframe".into());
     asm.push("    RET".into());
     asm.push("    RET  // sacrificial: the UART->DMA loader can drop the last word".into());
+}
+
+// ---- two cores ----------------------------------------------------------
+
+/// Core 1 of a two-core build serves the users after core 0's. Both data
+/// memories hold the same image, so it first copies its users' inputs (at
+/// b_at) over core 0's (at in_at), then runs the same code on them. Every lane
+/// copies every blockDim-th byte, and all lanes loop the same number of times
+/// (no divergence), so the last pass may write up to blockDim - 1 bytes past
+/// the inputs: into the SPLIT_GAP bytes the planner leaves there.
+fn gen_split_copy(asm: &mut Vec<String>, p: &Plan) {
+    asm.push(format!("// ---- block 1 serves the later users: copy their {} input bytes over block 0's ----", p.in_bytes));
+    asm.push("    BID  R0".into());
+    asm.push("    MOV  R1, #0".into());
+    asm.push("    CMP  R0, R1".into());
+    asm.push("    BRz  Lsplit_done".into());
+    asm.push("    TID  R1".into());
+    asm.push("    BDIM R5".into());
+    asm.push(lit(2, p.b_at));
+    asm.push("    ADD  R2, R2, R1".into());               // source: core 1's inputs + lane
+    bump(asm, 1, p.in_at, 3);                              // destination: core 0's + lane
+    asm.push("    MOV  R6, #0".into());                    // bytes covered, the same in every lane
+    asm.push(lit(3, p.in_bytes));
+    asm.push("Lsplit:".into());
+    asm.push("    CMP  R6, R3".into());
+    asm.push("    BRzp Lsplit_done".into());
+    asm.push("    LDR  R4, [R2]".into());
+    asm.push("    STR  R4, [R1]".into());
+    asm.push("    ADD  R1, R1, R5".into());
+    asm.push("    ADD  R2, R2, R5".into());
+    asm.push("    ADD  R6, R6, R5".into());
+    asm.push("    BR   Lsplit".into());
+    asm.push("Lsplit_done:".into());
+}
+
+/// Core 1 has no users (one user, --stream, or a tensor-core pass that serves
+/// them all): it stops at the top of every segment instead of computing core
+/// 0's answer a second time, after the marker that ends the segment if this is
+/// not the last one (the host counts one per block).
+fn gen_idle_core1(marker: Option<usize>) -> Vec<String> {
+    let mut asm = vec!["// ---- block 1 has no users: stop ----".to_string()];
+    asm.push("    BID  R0".into());
+    asm.push("    MOV  R1, #0".into());
+    asm.push("    CMP  R0, R1".into());
+    asm.push("    BRz  Lbusy".into());
+    if let Some(k) = marker {
+        asm.push(lit(2, MMIO_TX));
+        asm.push(lit(3, k));
+        asm.push("    STR  R3, [R2]".into());
+    }
+    asm.push("    RET".into());
+    asm.push("Lbusy:".into());
+    asm
 }
 
 // ---- segments: models whose code does not fit the instruction memory ----
@@ -994,7 +1132,7 @@ fn gen_segment_end(asm: &mut Vec<String>, k: usize) {
 }
 
 /// Pack the units into as few segments as fit `rom` words each, in order.
-fn split(title: &str, head: Vec<String>, units: Vec<Unit>, tail: Vec<String>, rom: usize,
+fn split_segments(title: &str, head: Vec<String>, units: Vec<Unit>, tail: Vec<String>, rom: usize,
          tc_prologue: bool, users: usize) -> Result<Vec<Vec<String>>, String> {
     let mut pro = Vec::new();
     if tc_prologue {
@@ -1129,7 +1267,7 @@ fn main() {
         .unwrap_or_else(|| "models/mlp_169_32_10.json".into());
     let src = fs::read_to_string(&path).unwrap_or_else(|e| panic!("cannot read {}: {}", path, e));
     let graph: Graph = serde_json::from_str(&src).expect("bad graph JSON");
-    let model = lower(graph).unwrap_or_else(|e| { eprintln!("ERROR: {}", e); std::process::exit(1) });
+    let full = lower(graph).unwrap_or_else(|e| { eprintln!("ERROR: {}", e); std::process::exit(1) });
 
     let flag = |f: &str| std::env::args().any(|a| a == f);
     let mode = match (flag("--tc"), flag("--stream")) {
@@ -1138,7 +1276,18 @@ fn main() {
         (false, true) => Mode::Stream,
         _ => { eprintln!("ERROR: --tc and --stream are two ways to run the same layers, pick one"); std::process::exit(1) }
     };
-    let p = plan(&model, mode).unwrap_or_else(|e| { eprintln!("ERROR: {}", e); std::process::exit(1) });
+    // the program both cores run is compiled for core 0's users; core 1 gets
+    // its own users' inputs in a second region of the image
+    let (c0, c1) = choose_cores(&full, mode).unwrap_or_else(|e| { eprintln!("ERROR: {}", e); std::process::exit(1) });
+    let mut model = full.clone();
+    model.users = c0;
+    model.input = full.input[..c0 * full.in_len()].to_vec();
+    let split = (c1 > 0).then(|| {
+        let mut input = full.input[c0 * full.in_len()..].to_vec();
+        input.resize(c0 * full.in_len(), 0);            // padding users: computed, never sent
+        Split { input }
+    });
+    let p = plan(&model, mode, split.as_ref()).unwrap_or_else(|e| { eprintln!("ERROR: {}", e); std::process::exit(1) });
     check(&model, &p, mode).unwrap_or_else(|e| { eprintln!("ERROR: {}", e); std::process::exit(1) });
 
     // --rom-words N: pretend the instruction memory is smaller, so tests can
@@ -1156,6 +1305,9 @@ fn main() {
     // streamed Linears are one unit each), and the epilogue.
     let tc_prologue = mode == Mode::Tc && model.layers.iter().any(Layer::is_dense);
     let mut head = Vec::new();
+    if split.is_some() {
+        gen_split_copy(&mut head, &p);
+    }
     if tc_prologue {
         gen_tc_prologue(&mut head, model.users);
     }
@@ -1188,7 +1340,7 @@ fn main() {
         }
     }
     let mut tail = Vec::new();
-    gen_epilogue(&mut tail, &model, &p);
+    gen_epilogue(&mut tail, &model, &p, (c1 > 0 && c1 < c0).then_some(c1));
 
     let mut whole = vec![title.clone()];
     whole.extend(head.iter().cloned());
@@ -1196,12 +1348,21 @@ fn main() {
         whole.extend(u.asm.iter().cloned());
     }
     whole.extend(tail.iter().cloned());
-    let segments = if word_count(&whole) <= rom_words {
+    // core 1 with no users stops at the top of every segment: leave room
+    let idle = c1 == 0;
+    let (stop_last, stop_mid) = (word_count(&gen_idle_core1(None)), word_count(&gen_idle_core1(Some(63))));
+    let mut segments = if word_count(&whole) + if idle { stop_last } else { 0 } <= rom_words {
         vec![whole]
     } else {
-        split(&title, head, units, tail, rom_words, tc_prologue, model.users)
+        split_segments(&title, head, units, tail, rom_words - if idle { stop_mid } else { 0 }, tc_prologue, model.users)
             .unwrap_or_else(|e| { eprintln!("ERROR: {}", e); std::process::exit(1) })
     };
+    if idle {
+        let n = segments.len();
+        for (k, seg) in segments.iter_mut().enumerate() {
+            seg.splice(1..1, gen_idle_core1((k + 1 < n).then_some(k)));
+        }
+    }
     let words: Vec<usize> = segments.iter().map(|s| word_count(s)).collect();
 
     fs::create_dir_all("build").unwrap();
@@ -1228,7 +1389,7 @@ fn main() {
         let _ = fs::remove_file(&weights_file);     // left by an earlier --stream build
     }
     // one frame per user
-    let replies: Vec<(Vec<u8>, usize)> = (0..model.users).map(|u| eval(&model, u)).collect();
+    let replies: Vec<(Vec<u8>, usize)> = (0..full.users).map(|u| eval(&full, u)).collect();
     let mut expect: Vec<u8> = Vec::new();
     for (scores, pred) in &replies {
         expect.push((scores.len() + 1) as u8);
@@ -1246,6 +1407,12 @@ fn main() {
         };
         println!("  layer {:<8} {:<34} weights@{:<6} out@{:<6} ({} bytes)",
                  l.name, what, p.w[i], p.xout[i], l.out_len());
+    }
+    if c1 > 0 {
+        println!("cores  core 0 serves users 0..{}, core 1 users {}..{} (its inputs at {}, copied over core 0's)",
+                 c0 - 1, c0, full.users - 1, p.b_at);
+    } else {
+        println!("cores  core 0 serves {}; core 1 has no users and stops at once", if full.users > 1 { "all users" } else { "the user" });
     }
     println!("memory {} / {} bytes  ({} loaded, {} GPU-written)",
              p.total, model.memory_budget_bytes, p.image.len(), p.total - p.image.len());

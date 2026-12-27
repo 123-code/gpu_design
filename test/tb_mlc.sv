@@ -64,8 +64,8 @@ module tb;
 
     reg [15:0] prog [0:255];
     reg [7:0]  data [0:8191];
-    reg [7:0]  want [0:1023];  // 'expect' is a reserved SVA keyword
-    reg [7:0]  got  [0:1023];
+    reg [7:0]  want [0:4095];  // 'expect' is a reserved SVA keyword
+    reg [7:0]  got  [0:4095];
     localparam WEIGHTS_AT = 32'h10000, WEIGHTS_MAX = 2097152 - WEIGHTS_AT;   // 2 MB of SDRAM
     reg [7:0]  weights [0:WEIGHTS_MAX-1];
     reg [8*512-1:0] prog_file, data_file, expect_file, weights_file;
@@ -134,7 +134,7 @@ module tb;
             $finish;
         end
         // a harness that compares zero bytes would "pass" anything
-        if (prog_words < 1 || prog_words > 256 || data_bytes < 1 || data_bytes > 8191 || n_reply < 2 || n_reply > 1024) begin
+        if (prog_words < 1 || prog_words > 256 || data_bytes < 1 || data_bytes > 8191 || n_reply < 2 || n_reply > 4096) begin
             $display("RESULT: ERROR - bad sizes prog=%0d data=%0d reply=%0d", prog_words, data_bytes, n_reply);
             $finish;
         end

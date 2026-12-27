@@ -15,6 +15,8 @@ Usage: python3 fuzz_mlc.py [--n 50] [--seed 1] [--jobs 8] [--keep] [--tc | --str
   --stream  compile with graph_compiler --stream (Linear weights stream from
             global memory): larger layers, half of them int4
 Both flags also draw 1 to 4 users (independent inputs that share the weights).
+  --users N  draw 1 to N users instead (up to 8; also without --tc / --stream),
+            so the compiler spreads them over both cores
   --verilator  simulate with Verilator instead of Icarus: half a minute to
             build, then ~100x faster, so worth it from a few dozen cases up
   --board   simulate the streaming board (test/cfg_stream.v) instead of the
@@ -46,6 +48,7 @@ VERILATOR = "--verilator" in sys.argv[1:]
 DEEP = "--deep" in sys.argv[1:]
 ROM = int(sys.argv[sys.argv.index("--rom") + 1]) if "--rom" in sys.argv[1:] else None
 COMPILE = FLAG + (["--rom-words", str(ROM)] if ROM else [])
+MAXU = int(sys.argv[sys.argv.index("--users") + 1]) if "--users" in sys.argv[1:] else None
 VL_DIR = os.path.join(HERE, "build", "vl_mlc")
 # Verilator has no X: start every register at a random value instead
 RUN = [os.path.join(VL_DIR, "sim_vl"), "+verilator+rand+reset+2"] if VERILATOR else ["vvp", "-n", SIM]
@@ -137,10 +140,10 @@ def calibrate(rng, seed, tensors, nodes):
     real frontend, so activations stay alive and bugs reach the reply. The rest
     keep a random shift to exercise saturation."""
     g = {"model_name": f"fuzz{seed}", "memory_budget_bytes": 8192, "tensors": tensors, "nodes": nodes}
-    if FLAG:                             # more users: more inputs, back to back
+    if FLAG or MAXU:                     # more users: more inputs, back to back
         r2 = random.Random(seed * 7919)
         x0 = tensors["%x0"]
-        for _ in range(r2.choice([1, 2, 3, 4, 4]) - 1):
+        for _ in range((r2.randint(1, MAXU) if MAXU else r2.choice([1, 2, 3, 4, 4])) - 1):
             x0["data"] = x0["data"] + pixels(r2, prod(x0["shape"]))
     for n in nodes:
         if n["op"] in ("Linear", "Conv2d") and rng.random() < 0.75:
@@ -213,7 +216,7 @@ def reference_one(g, x, peaks=None):
 # ---- one case ---------------------------------------------------------------
 
 def case_dir(seed):
-    tag = "".join(f[2:] for f in FLAG) + "deep" * DEEP + (f"rom{ROM}" if ROM else "")
+    tag = "".join(f[2:] for f in FLAG) + "deep" * DEEP + (f"rom{ROM}" if ROM else "") + (f"u{MAXU}" if MAXU else "")
     return os.path.join(OUT, tag + str(seed))
 
 

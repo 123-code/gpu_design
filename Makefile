@@ -187,14 +187,14 @@ run-mlp2:       ## Run the compiled 2-layer MLP on the FPGA and read back scores
 	$(MAKE) mlc
 	cd software && b=build/$(MODEL); w=; if [ -s $$b.weights.hex ]; then w="--load 0x10000 $$b.weights.hex"; fi; \
 	  s=1; while [ -e $$b.seg$$s.hex ]; do w="$$w --seg $$b.seg$$s.hex"; s=$$((s+1)); done; \
-	  python3 send_kernel.py $$b.hex $$w --data-hex $$b.data.hex --pad 1 --read 24
+	  python3 send_kernel.py $$b.hex $$w --data-hex $$b.data.hex --pad 1 --read $$(wc -l < $$b.expect.hex)
 
-run-users:      ## Four digits at once on the FPGA, streaming board (oss_build/build_board.sh stream): both cores answer, 4 x [len][scores][digit] each
+run-users:      ## Four digits at once on the FPGA, streaming board (oss_build/build_board.sh stream): 4 x [len][scores][digit] (core 1 stays idle: the cores share one engine)
 	cd software && python3 with_digits.py models/mnist_mlp.json build/digits.json $(DIGITS)
 	cd software && cargo run --quiet --bin graph_compiler -- build/digits.json --stream
 	cd software && cargo run --quiet -- build/digits.asm build/digits.hex
 	cd software && python3 send_kernel.py build/digits.hex --load 0x10000 build/digits.weights.hex \
-	    --data-hex build/digits.data.hex --pad 1 --read 96
+	    --data-hex build/digits.data.hex --pad 1 --read $$(wc -l < build/digits.expect.hex)
 
 sim-nn:         ## AI demo: a neuron written in J++ (nn.jpp) runs on the MAC, computes 64
 	cd software && cargo run --quiet --bin jpp -- nn.jpp nn.asm
