@@ -888,7 +888,14 @@ module llm_engine (
     wire signed [17:0] sq_in = e4_v ? e4_x : q3_x;
     wire [2:0] ss_ra = sq_v ? sq_u : nu_u;
     wire [43:0] ss_rd = ss[ss_ra];
-    wire signed [31:0] best_rd = best[q2c_u];
+    // the word scores' running best: user u's read a stage early (its next row is 36+ cycles on),
+    // the compare registered (cls_take), the write a stage later
+    reg signed [31:0] best_q;
+    reg        cls_take;
+    reg [2:0]  cls_u;
+    reg signed [31:0] cls_y;
+    reg [12:0] cls_arg;
+    reg [8:0]  e4_ra, q3_ra;
     always @(*) begin
         // the row's multiplier word, read as the row leaves the datapath (so it is out at res_v)
         ms_raddr = (d4_v && d4_last) ? {d4_row[10], d4_row[9:2]} : {res_row[10], res_row[9:2]};
@@ -902,7 +909,9 @@ module llm_engine (
         if (ao_write) begin
             xb_we[au_u] <= 1'b1; xb_waddr <= {2'b0, o3_j}; xb_be <= 8'd1 << o3_l; xb_wdata <= {8{o3_b}};
         end
-        if (e4_v) begin res_we <= 1'b1; res_waddr <= eu_u * 36 + e4_i[8:3]; res_lane <= e4_i[2:0]; res_wval <= e4_x; end
+        e4_ra <= eu_u * 36 + e3b_i[8:3];                       // e4's RES word, a stage early
+        q3_ra <= q2c_u * 36 + pp_row[8:3];                     // Q3's (P_RES), a stage early
+        if (e4_v) begin res_we <= 1'b1; res_waddr <= e4_ra; res_lane <= e4_i[2:0]; res_wval <= e4_x; end
         // squares: EU (e4), PP (Q3, P_RES), then the sum of squares
         sqa_v <= e4_v || (q3_v && pp_mode == P_RES);
         sqa_u <= e4_v ? eu_u : q3_u;
@@ -946,6 +955,11 @@ module llm_engine (
         q2_y <= (q1c_t + 33'sd1) >>> 1;
         q2_xold <= q1c_xold;
         q2_silu <= silu_rom[q1c_g + 10'sd512];
+        // the word scores: the user's best so far (Q2), and whether this row beats it (Q2c)
+        best_q <= best[q2_u];
+        cls_take <= q2c_v && pp_mode == P_CLS && ((pp_base == 0 && pp_row == 0) || q2c_y > best_q);
+        cls_u <= q2c_u; cls_y <= q2c_y[31:0]; cls_arg <= pp_row + pp_base;
+        if (cls_take) begin best[cls_u] <= cls_y; arg[cls_u] <= cls_arg; end
         // Q2 -> Q2c: the clips
         q2c_u <= q2_u; q2c_y <= q2_y; q2c_xold <= q2_xold; q2c_silu <= q2_silu;
         q2_y13 <= q2_c13[12:0]; q2_y16 <= q2_y16c; q2_y18 <= q2_c18[17:0]; q2_y10 <= q2_c10[9:0];
@@ -960,9 +974,7 @@ module llm_engine (
                 end
                 P_RES: q3_x <= q2_xc[17:0];
                 P_W13: if (!pp_row[0]) g13[q2c_u] <= q2_y10;
-                P_CLS: if ((pp_base == 0 && pp_row == 0) || q2c_y > best_rd) begin
-                           best[q2c_u] <= q2c_y[31:0]; arg[q2c_u] <= pp_row + pp_base;
-                       end
+                P_CLS: ;
                 default: ;
             endcase
         end
@@ -975,7 +987,7 @@ module llm_engine (
             if (pp_mode == P_QKV && pp_blk != 1) begin q3_rot[0] <= mp0; q3_rot[1] <= mp1; end
             if (pp_mode == P_W13 && pp_row[0]) q3_silu_prod <= mp0;
             if (pp_mode == P_RES) begin
-                res_we <= 1'b1; res_waddr <= q3_u * 36 + pp_row[8:3]; res_lane <= pp_row[2:0]; res_wval <= q3_x;
+                res_we <= 1'b1; res_waddr <= q3_ra; res_lane <= pp_row[2:0]; res_wval <= q3_x;
             end
         end
         // Q4 -> Q5: write back what came from the products
@@ -1160,7 +1172,7 @@ module llm_engine (
             case (hj_state)
                 HJ_IDLE: if (hj_req) begin
                     hj_kind <= hj_req_kind; hj_head <= hj_req_head; hj_u <= 0;
-                    hj_a <= 0; hj_i <= 0;
+                    hj_a <= 0;
                     hj_state <= (hj_req_kind == 2'd1) ? HJ_SCALE : HJ_LOAD;
                 end
                 HJ_LOAD: begin
@@ -1215,7 +1227,7 @@ module llm_engine (
                         end
                         if (hj_u == U - 1) hj_state <= HJ_IDLE;
                         else begin
-                            hj_u <= hj_u + 3'd1; hj_a <= 0; hj_i <= 0;
+                            hj_u <= hj_u + 3'd1; hj_a <= 0;
                             hj_state <= (hj_kind == 2'd1) ? HJ_SCALE : HJ_LOAD;
                         end
                     end
