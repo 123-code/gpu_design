@@ -331,6 +331,7 @@ module llm_engine (
                SR_KG = 4'd6, SR_ROT = 4'd7, SR_PLEN = 4'd8, SR_PROMPT = 4'd9, SR_MAT = 4'd10,
                SR_EMBM = 4'd11, SR_EMB = 4'd12, SR_K = 4'd14, SR_V = 4'd15;
     reg [3:0]  sr_mode;
+    reg [15:0] sr_oh;                    // sr_mode, one-hot: what the stream's logic tests
     reg [18:0] sr_n;                     // words delivered so far
     reg [18:0] sr_len;
     wire       sr_done = (sr_n == sr_len);
@@ -401,7 +402,7 @@ module llm_engine (
         end else if (rd_valid) begin
             sr_n <= sr_n + 19'd1;
             // header: bytes 0..16 of the layer's block (the fixed shifts are not kept)
-            if (sr_mode == SR_HDR) begin
+            if (sr_oh[SR_HDR]) begin
                 case (sr_n[2:0])
                     3'd0: begin shk <= rd_data[7:0]; shv <= rd_data[15:8]; shq <= rd_data[23:16]; shwo <= rd_data[31:24]; end
                     3'd1: begin shg <= rd_data[7:0]; shw <= rd_data[15:8]; shw2 <= rd_data[23:16]; end
@@ -411,27 +412,30 @@ module llm_engine (
                     default: ;
                 endcase
             end
-            if (sr_mode == SR_FHDR && sr_n == 0) begin n3s2 <= rd_data[15:8]; shc <= rd_data[23:16]; shr <= rd_data[31:24]; end
-            if (sr_mode == SR_FHDR && sr_n == 1) begin shec <= rd_data[7:0]; sher <= rd_data[15:8]; end
+            // (FHDR is 4 words, KG 8: their word's low bits are enough)
+            if (sr_oh[SR_FHDR] && sr_n[1:0] == 0) begin n3s2 <= rd_data[15:8]; shc <= rd_data[23:16]; shr <= rd_data[31:24]; end
+            if (sr_oh[SR_FHDR] && sr_n[1:0] == 1) begin shec <= rd_data[7:0]; sher <= rd_data[15:8]; end
             // 16-bit gains: word k (gains 2k, 2k+1) to A (k even) or B (k odd), at 256 + k/2
-            if (sr_mode == SR_G) begin
+            if (sr_oh[SR_G]) begin
                 cka_we <= !sr_n[0]; ckb_we <= sr_n[0];
                 ckq_waddr <= {1'b1, sr_n[8:1]}; ckq_wdata <= rd_data;
             end
-            if (sr_mode == SR_CK) begin cka_we <= 1'b1; ckq_waddr <= sr_n[8:0]; ckq_wdata <= rd_data; end
-            if (sr_mode == SR_CQ) begin ckb_we <= 1'b1; ckq_waddr <= sr_n[8:0]; ckq_wdata <= rd_data; end
-            if (sr_mode == SR_KG) begin
+            if (sr_oh[SR_CK]) begin cka_we <= 1'b1; ckq_waddr <= sr_n[8:0]; ckq_wdata <= rd_data; end
+            if (sr_oh[SR_CQ]) begin ckb_we <= 1'b1; ckq_waddr <= sr_n[8:0]; ckq_wdata <= rd_data; end
+            if (sr_oh[SR_KG]) begin
                 // kap at words 0..2, Go at 4..6
-                if (sr_n < 3) begin kap[2 * sr_n] <= rd_data[15:0]; kap[2 * sr_n + 1] <= rd_data[31:16]; end
-                if (sr_n >= 4 && sr_n < 7) begin go_[2 * (sr_n - 4)] <= rd_data[15:0]; go_[2 * (sr_n - 4) + 1] <= rd_data[31:16]; end
+                for (int k = 0; k < 3; k = k + 1) begin
+                    if (sr_n[2:0] == k) begin kap[2 * k] <= rd_data[15:0]; kap[2 * k + 1] <= rd_data[31:16]; end
+                    if (sr_n[2:0] == k + 4) begin go_[2 * k] <= rd_data[15:0]; go_[2 * k + 1] <= rd_data[31:16]; end
+                end
             end
-            if (sr_mode == SR_ROT) rot[sr_n[4:0]] <= {rd_data[27:16], rd_data[11:0]};
-            if (sr_mode == SR_PLEN) begin
+            if (sr_oh[SR_ROT]) rot[sr_n[4:0]] <= {rd_data[27:16], rd_data[11:0]};
+            if (sr_oh[SR_PLEN]) begin
                 plen[2 * sr_n[1:0]] <= rd_data[8:0]; plen[2 * sr_n[1:0] + 1] <= rd_data[24:16];
             end
-            if (sr_mode == SR_PROMPT) sr_prompt_row <= sr_prompt_half[0] ? rd_data[28:16] : rd_data[12:0];
-            if (sr_mode == SR_EMBM) eu_M <= rd_data[8 * sr_m_byte +: 8];
-            if (sr_mode == SR_EMB) begin
+            if (sr_oh[SR_PROMPT]) sr_prompt_row <= sr_prompt_half[0] ? rd_data[28:16] : rd_data[12:0];
+            if (sr_oh[SR_EMBM]) eu_M <= rd_data[8 * sr_m_byte +: 8];
+            if (sr_oh[SR_EMB]) begin
                 if (!sr_emb8) begin ebuf_we <= 1'b1; ebuf_waddr <= sr_n[6:0]; ebuf_wdata <= rd_data; end
                 else if (!sr_n[0]) begin
                     // a pair's low nibbles; the last pair's bytes 4..7 go now
@@ -447,7 +451,7 @@ module llm_engine (
                     if (sr_n + 19'd1 == sr_len) sr_flush <= 1'b1;
                 end
             end
-            if (sr_mode == SR_K) begin
+            if (sr_oh[SR_K]) begin
                 // a position: words 0..2 its scale bytes (keys' heads 0..5, values' 0..5), 3..38 its keys
                 if (cw_j == 0) sr_ks[31:0] <= rd_data;
                 if (cw_j == 1) begin sr_ks[47:32] <= rd_data[15:0]; sr_vs_lo <= rd_data[31:16]; end
@@ -464,7 +468,7 @@ module llm_engine (
                 end
                 if (cw_j == 38) begin cw_j <= 0; cw_t <= cw_t + 8'd1; end else cw_j <= cw_j + 6'd1;
             end
-            if (sr_mode == SR_V) begin
+            if (sr_oh[SR_V]) begin
                 d0_v <= 1'b1; d0_word <= rd_data; d0_t <= cw_t; d0_j <= cw_j; d0_h <= sr_h;
                 d0_first <= (cw_t == 0);
                 d0_last  <= (sr_c == 5);
@@ -472,7 +476,7 @@ module llm_engine (
                 if (sr_c == 5) sr_h <= (sr_h == 5) ? 3'd0 : sr_h + 3'd1;
                 if (cw_j == 35) begin cw_j <= 0; cw_t <= cw_t + 8'd1; end else cw_j <= cw_j + 6'd1;
             end
-            if (sr_mode == SR_MAT) begin
+            if (sr_oh[SR_MAT]) begin
                 if (mw_in_m) begin
                     ms_we <= 1'b1;
                     ms_waddr <= {mw_row[10], mw_m[7:0]};
@@ -538,8 +542,10 @@ module llm_engine (
     reg [5:0]  d2_j;
     reg [7:0]  d2_ks;                    // the key scale byte of this head (scores)
     reg [31:0] nb2;                      // the weight word
-    reg signed [4:0] w2 [0:7];           // the DSP users' weights: a nibble, signed unless a low nibble of int8
-    reg signed [8:0] x2 [0:NDSP-1][0:7]; // their inputs (user 0's weighted sum: u8)
+    // the DSP users' weights (a nibble, signed unless a low nibble of int8) and inputs (user 0's
+    // weighted sum: u8), as they go into stage 2: the multipliers' A and B registers take them
+    reg  [8 * 9 - 1:0]        w2_df;
+    reg  [NDSP * 8 * 9 - 1:0] x2_df;
     reg signed [7:0] xs2 [0:U-1][0:7];
     wire       d1_lo8 = dp_int8 && !d1_w[0];
     always @(posedge clk) begin
@@ -547,14 +553,19 @@ module llm_engine (
         d2_first <= d1_first; d2_last <= d1_last; d2_row <= d1_row; d2_t <= d1_t; d2_j <= d1_j; d2_ks <= d1_ks;
         d2_hi <= dp_int8 && d1_w[0]; d2_lo8 <= d1_lo8;
         nb2 <= d1_word;
-        for (int j = 0; j < 8; j = j + 1) begin
-            w2[j] <= {d1_lo8 ? 1'b0 : d1_word[4 * j + 3], d1_word[4 * j +: 4]};
-            if (dp_kind == K_SC) x2[0][j] <= {qb_q[8 * j + 7], qb_q[8 * j +: 8]};
-            else if (dp_kind == K_OUT) begin
-                for (int k = 0; k < 6; k = k + 1) if (d1_h == k) x2[0][j] <= {1'b0, a2b_q[8 * k +: 8]};
-            end else x2[0][j] <= {xb_q[0][8 * j + 7], xb_q[0][8 * j +: 8]};
-            for (int i = 1; i < NDSP; i = i + 1) x2[i][j] <= {xb_q[i][8 * j + 7], xb_q[i][8 * j +: 8]};
+        for (int j = 0; j < 8; j = j + 1)
             for (int i = NDSP; i < U; i = i + 1) xs2[i][j] <= xb_q[i][8 * j +: 8];
+    end
+    always @(*) begin
+        w2_df = 0; x2_df = 0;
+        for (int j = 0; j < 8; j = j + 1) begin
+            // 5 bits, sign-extended to 9
+            w2_df[9 * j +: 9] = {{4{d1_lo8 ? 1'b0 : d1_word[4 * j + 3]}}, d1_lo8 ? 1'b0 : d1_word[4 * j + 3], d1_word[4 * j +: 4]};
+            if (dp_kind == K_SC) x2_df[9 * j +: 9] = {qb_q[8 * j + 7], qb_q[8 * j +: 8]};
+            else if (dp_kind == K_OUT) begin
+                for (int k = 0; k < 6; k = k + 1) if (d1_h == k) x2_df[9 * j +: 9] = {1'b0, a2b_q[8 * k +: 8]};
+            end else x2_df[9 * j +: 9] = {xb_q[0][8 * j + 7], xb_q[0][8 * j +: 8]};
+            for (int i = 1; i < NDSP; i = i + 1) x2_df[9 * (8 * i + j) +: 9] = {xb_q[i][8 * j + 7], xb_q[i][8 * j +: 8]};
         end
     end
     // stage 2 -> 3: products (DSP users), gated sums (the others)
@@ -562,7 +573,36 @@ module llm_engine (
                                           input signed [7:0] c, input signed [7:0] d);
         gsum4 = (on[0] ? a : 8'sd0) + (on[1] ? b : 8'sd0) + (on[2] ? c : 8'sd0) + (on[3] ? d : 8'sd0);
     endfunction
+    // the products: on the board, MULT9X9s whose A, B and output registers are stage 2's weights and
+    // inputs and stage 3's products (AREG, BREG, OUT_REG), so those 1,500 flops, and the output's
+    // pass-through LUTs, are not in the fabric, and the wires to and from a multiplier get a cycle
+    // each; in simulation, the same three registers here
+    wire [NDSP * 8 * 18 - 1:0] p3_flat;
+`ifdef SYNTH
+    genvar gpi, gpj;
+    for (gpi = 0; gpi < NDSP; gpi = gpi + 1) begin : pu
+        for (gpj = 0; gpj < 8; gpj = gpj + 1) begin : pj
+            MULT9X9 #(.AREG(1'b1), .BREG(1'b1), .OUT_REG(1'b1), .PIPE_REG(1'b0), .ASIGN_REG(1'b0),
+                      .BSIGN_REG(1'b0), .SOA_REG(1'b0), .MULT_RESET_MODE("SYNC")) m (
+                .A(w2_df[9 * gpj +: 9]), .B(x2_df[9 * (8 * gpi + gpj) +: 9]), .SIA(9'd0), .SIB(9'd0),
+                .ASIGN(1'b1), .BSIGN(1'b1), .ASEL(1'b0), .BSEL(1'b0), .CE(1'b1), .CLK(clk), .RESET(1'b0),
+                .DOUT(p3_flat[18 * (8 * gpi + gpj) +: 18]), .SOA(), .SOB());
+        end
+    end
+`else
+    reg  [8 * 9 - 1:0]        w2_q;
+    reg  [NDSP * 8 * 9 - 1:0] x2_q;
+    reg  [NDSP * 8 * 18 - 1:0] p3_q;
+    always @(posedge clk) begin
+        w2_q <= w2_df; x2_q <= x2_df;
+        for (int i = 0; i < NDSP; i = i + 1)
+            for (int j = 0; j < 8; j = j + 1)
+                p3_q[18 * (8 * i + j) +: 18] <= $signed(w2_q[9 * j +: 9]) * $signed(x2_q[9 * (8 * i + j) +: 9]);
+    end
+    assign p3_flat = p3_q;
+`endif
     reg signed [13:0] p3 [0:NDSP-1][0:7];
+    always @(*) for (int i = 0; i < NDSP; i = i + 1) for (int j = 0; j < 8; j = j + 1) p3[i][j] = p3_flat[18 * (8 * i + j) +: 14];
     reg signed [9:0]  pe3 [0:U-1][0:3];
     reg signed [9:0]  po3 [0:U-1][0:3];
     reg        d3_v, d3_first, d3_last, d3_hi, d3_lo8;
@@ -574,8 +614,7 @@ module llm_engine (
         d3_v <= d2_v && !reset;
         d3_first <= d2_first; d3_last <= d2_last; d3_row <= d2_row; d3_t <= d2_t; d3_j <= d2_j; d3_ks <= d2_ks;
         d3_hi <= d2_hi; d3_lo8 <= d2_lo8;
-        for (int i = 0; i < NDSP; i = i + 1)
-            for (int j = 0; j < 8; j = j + 1) p3[i][j] <= w2[j] * x2[i][j];
+
         for (int i = NDSP; i < U; i = i + 1)
             for (int b = 0; b < 4; b = b + 1) begin
                 pe3[i][b] <= gsum4({nb2[24 + b], nb2[16 + b], nb2[8 + b], nb2[b]}, xs2[i][0], xs2[i][2], xs2[i][4], xs2[i][6]);
@@ -1712,6 +1751,7 @@ module llm_engine (
     // each state's stream request, worked out from the state and registered: the issue then
     // only loads rd_addr, rd_len and sr_mode from registers (q_hold gives them their cycle)
     reg [3:0]  rq_mode_c, rq_mode;
+    reg [15:0] rq_oh;
     reg [20:0] rq_addr_c, rq_addr;
     reg [18:0] rq_len_c, rq_len;
     always @(*) begin
@@ -1745,7 +1785,7 @@ module llm_engine (
     end
     reg nx_more;                         // Q_NEXT: user q_u's prompt has a word after pos
     always @(posedge clk) begin
-        rq_mode <= rq_mode_c; rq_addr <= rq_addr_c; rq_len <= rq_len_c;
+        rq_mode <= rq_mode_c; rq_oh <= 16'd1 << rq_mode_c; rq_addr <= rq_addr_c; rq_len <= rq_len_c;
         nx_more <= (pos + 9'd1 < plen[q_u]);
         q_chunk_r <= q_chunk;
         emb_p1 <= q_chunk_r + q_mw;
@@ -1760,7 +1800,7 @@ module llm_engine (
     endtask
     task automatic issue_rq;
         begin
-            rd_go <= 1'b1; rd_addr <= rq_addr; rd_len <= rq_len; sr_mode <= rq_mode; q_issued <= 1'b1;
+            rd_go <= 1'b1; rd_addr <= rq_addr; rd_len <= rq_len; sr_mode <= rq_mode; sr_oh <= rq_oh; q_issued <= 1'b1;
         end
     endtask
     task automatic matrix(input [12:0] rows, input [6:0] rw, input int8, input region, input [2:0] mode);
@@ -1777,7 +1817,7 @@ module llm_engine (
         rd_go <= 1'b0; nu_go <= 1'b0; eu_go <= 1'b0; sm_go <= 1'b0; dv_go <= 1'b0; ao_go <= 1'b0; kw_go <= 1'b0;
         ckpt <= 1'b0; tok_valid <= 1'b0;
         if (reset) begin
-            go_to(Q_IDLE); running <= 1'b0; stream_done(); sr_mode <= SR_NONE;
+            go_to(Q_IDLE); running <= 1'b0; stream_done(); sr_mode <= SR_NONE; sr_oh <= 16'd1 << SR_NONE;
         end else case (q_state)
             Q_IDLE: if (start) begin
                 running <= 1'b1; steps <= nsteps; pos <= 0; pos24 <= 0; pos36 <= 0; pos39 <= 0;

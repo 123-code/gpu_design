@@ -260,8 +260,8 @@ module llm_sdram #(
                             // beat 0 now, with the command
                             wactive <= 1'b1; wbeat <= 2'd1; wword <= ptr + 21'd1;
                             dq_oe <= 1'b1;
-                            dq_out    <= w_beat0 ? wr_data : 32'd0;
-                            sdram_dqm <= w_beat0 ? ~wr_be : 4'b1111;
+                            dq_out    <= wr_next_r ? wr_data : 32'd0;   // (= w_beat0)
+                            sdram_dqm <= wr_next_r ? ~wr_be : 4'b1111;
                         end else begin
                             rp_v[PIPE-1 -: 4] <= 4'b1111;
                             rp_w[PIPE-1] <= ptr + 21'd3; rp_w[PIPE-2] <= ptr + 21'd2;
