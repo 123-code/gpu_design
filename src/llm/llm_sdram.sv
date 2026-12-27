@@ -113,6 +113,7 @@ module llm_sdram #(
     // slot 0, last in S_WAIT's first cycle; both are read at the next slot 0, 3 or more cycles on)
     reg        last_burst;
     reg [3:0]  bmask_nx;
+    reg [20:0] nxt_r;
 
     // write data: beat k of the burst at ptr goes out k cycles after its WRITE.
     // wr_next: the word on wr_data is taken in this cycle (the WRITE's own beat,
@@ -135,7 +136,8 @@ module llm_sdram #(
     reg [18:0] run_n;                    // the run's length; last is worked out from it in S_WAIT
     always @(posedge clk) begin
         bmask_pre <= in_run(ptr, first, last);
-        bmask_nx  <= in_run(nxt, first, last);
+        nxt_r     <= nxt;
+        bmask_nx  <= in_run(nxt_r, first, last);              // (2 cycles after ptr: slot 0 is 3 or more on)
         last_burst <= (ptr[20:2] == last[20:2]);
     end
     wire       w_beat0 = (state == S_RUN) && (slot == 2'd0) && we_run && bmask[0];

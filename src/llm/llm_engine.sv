@@ -359,15 +359,15 @@ module llm_engine (
     // registered copies of the word, its number and the mode: their decode and its long enable
     // wires get a cycle each. They are read only after their stream, whose end the sequencer
     // sees two cycles after the last word (q_ready is registered).
-    reg        hw_v, hw_hdr, hw_fhdr, hw_kg, hw_plen, hw_vs, hw_vs1, hw_embm;
+    reg        hw_v, hw_hdr, hw_fhdr, hw_kg, hw_plen, hw_vs, hw_vs1, hw_embm, hw_k0, hw_k1;
     reg [1:0]  hw_mb;
-    reg [15:0] hw_vslo;
     reg [31:0] hw_d;
     reg [2:0]  hw_n;
     always @(posedge clk) begin
         hw_v <= rd_valid && !rd_go && !reset; hw_d <= rd_data; hw_n <= sr_n[2:0];
         hw_hdr <= sr_oh[SR_HDR]; hw_fhdr <= sr_oh[SR_FHDR]; hw_kg <= sr_oh[SR_KG]; hw_plen <= sr_oh[SR_PLEN];
-        hw_vs <= sr_oh[SR_K] && cw_j == 2; hw_vs1 <= cw_t[0]; hw_vslo <= sr_vs_lo;
+        hw_vs <= sr_oh[SR_K] && cw_j == 2; hw_vs1 <= cw_t[0];
+        hw_k0 <= sr_oh[SR_K] && cw_j == 0; hw_k1 <= sr_oh[SR_K] && cw_j == 1;
         hw_embm <= sr_oh[SR_EMBM]; hw_mb <= sr_m_byte;
         if (hw_v) begin
             // header: bytes 0..16 of the layer's block (the fixed shifts are not kept)
@@ -392,7 +392,9 @@ module llm_engine (
                 end
             if (hw_plen) begin plen[2 * hw_n[1:0]] <= hw_d[8:0]; plen[2 * hw_n[1:0] + 1] <= hw_d[24:16]; end
             // a key row's word 2: its position's value scales (read at the position's last score, 40+ cycles on)
-            if (hw_vs) begin if (hw_vs1) vs_buf1 <= {hw_d, hw_vslo}; else vs_buf0 <= {hw_d, hw_vslo}; end
+            if (hw_k0) sr_ks[31:0] <= hw_d;
+            if (hw_k1) begin sr_ks[47:32] <= hw_d[15:0]; sr_vs_lo <= hw_d[31:16]; end
+            if (hw_vs) begin if (hw_vs1) vs_buf1 <= {hw_d, sr_vs_lo}; else vs_buf0 <= {hw_d, sr_vs_lo}; end
             if (hw_embm) eu_M <= hw_d[8 * hw_mb +: 8];
         end
     end
@@ -480,8 +482,7 @@ module llm_engine (
             end
             if (sr_oh[SR_K]) begin
                 // a position: words 0..2 its scale bytes (keys' heads 0..5, values' 0..5), 3..38 its keys
-                if (cw_j == 0) sr_ks[31:0] <= rd_data;
-                if (cw_j == 1) begin sr_ks[47:32] <= rd_data[15:0]; sr_vs_lo <= rd_data[31:16]; end
+                // (words 0..2, the scales: a cycle late, below; word 3, the first key, comes after)
                 // (word 2, the values' scales: a cycle late, below)
                 if (cw_j >= 3) begin
                     d0_v <= 1'b1;
@@ -1183,21 +1184,21 @@ module llm_engine (
                         sc_x <= ((({13'd0, sc_a} << 12) + ({13'd0, sc_a} << 8)) + (({13'd0, sc_a} << 4) + {13'd0, sc_a})) >> 11;
                         sc_e <= 0; sc_busy <= 1'b1; sc_ld <= 1'b0;
                     end else if (sc_x == 0) begin
-                        hj_m <= 5'd16; hj_e <= -6'sd4; sc_busy <= 1'b0; hj_i <= 0; hj_state <= HJ_QW;
+                        hj_m <= 5'd16; hj_e <= -6'sd4; sc_busy <= 1'b0; hj_state <= HJ_QW;
                     end else if (sc_x >= 64) begin
                         sc_x <= sc_x >> 1; sc_e <= sc_e + 6'sd1;
                     end else if (sc_x >= 32) begin
                         hj_m <= (sc_mr == 32) ? 5'd16 : sc_mr[4:0];
                         hj_e <= (sc_mr == 32) ? ((sc_er + 6'sd1 > 11) ? 6'sd11 : sc_er + 6'sd1) : ((sc_er > 11) ? 6'sd11 : sc_er);
-                        sc_busy <= 1'b0; hj_i <= 0; hj_state <= HJ_QW;
+                        sc_busy <= 1'b0; hj_state <= HJ_QW;
                     end else if (sc_x >= 16) begin
                         hj_m <= sc_x[4:0]; hj_e <= (sc_e < -4) ? -6'sd4 : sc_e;
-                        sc_busy <= 1'b0; hj_i <= 0; hj_state <= HJ_QW;
+                        sc_busy <= 1'b0; hj_state <= HJ_QW;
                     end else begin
                         sc_x <= sc_x << 1; sc_e <= sc_e - 6'sd1;
                     end
                 end
-                HJ_QW: hj_state <= HJ_QUANT;
+                HJ_QW: begin hj_i <= 0; hj_state <= HJ_QUANT; end
                 HJ_QUANT: begin
                     s1_v <= 1'b1; s1_i <= hj_i; s1_sum_mode <= 1'b0;
                     if (hj_i == 47) hj_state <= HJ_NEXT; else hj_i <= hj_i + 6'd1;
@@ -1917,34 +1918,34 @@ module llm_engine (
     // only loads rd_addr, rd_len and sr_mode from registers (q_hold gives them their cycle)
     reg [3:0]  rq_mode_c, rq_mode;
     reg [15:0] rq_oh, rq_oh_c;
-    reg [20:0] rq_addr_c, rq_addr;
-    reg [18:0] rq_len_c, rq_len;
+    reg [20:0] rqa_addr_c, rqb_addr_c, rq_addr_a, rq_addr_b;     // two halves of the table, OR'd at the issue
+    reg [18:0] rqa_len_c, rqb_len_c, rq_len_a, rq_len_b;
     always @(*) begin
-        rq_mode_c = SR_NONE; rq_oh_c = 16'd1 << SR_NONE; rq_addr_c = 21'd0; rq_len_c = 19'd0;
+        rq_mode_c = SR_NONE; rq_oh_c = 16'd1 << SR_NONE; rqa_addr_c = 21'd0; rqa_len_c = 19'd0; rqb_addr_c = 21'd0; rqb_len_c = 19'd0;
         case (q_state)
-            Q_PLEN:   begin rq_mode_c = SR_PLEN; rq_oh_c = 16'd1 << SR_PLEN; rq_addr_c = A_PLEN; rq_len_c = 4; end
-            Q_TOK0:   begin rq_mode_c = SR_PROMPT; rq_oh_c = 16'd1 << SR_PROMPT; rq_addr_c = A_PROMPT + q_u * 128; rq_len_c = 1; end
-            Q_ROT:    begin rq_mode_c = SR_ROT; rq_oh_c = 16'd1 << SR_ROT; rq_addr_c = A_ROT + pos24; rq_len_c = 24; end
-            Q_FHDR:   begin rq_mode_c = SR_FHDR; rq_oh_c = 16'd1 << SR_FHDR; rq_addr_c = A_HDR; rq_len_c = 4; end
-            Q_GE:     begin rq_mode_c = SR_G; rq_oh_c = 16'd1 << SR_G; rq_addr_c = A_GE; rq_len_c = 144; end
-            Q_EMBM:   begin rq_mode_c = SR_EMBM; rq_oh_c = 16'd1 << SR_EMBM; rq_addr_c = q_chunk_r + q_r[9:2]; rq_len_c = 1; end
-            Q_EMB:    begin rq_mode_c = SR_EMB; rq_oh_c = 16'd1 << SR_EMB; rq_addr_c = emb_p1 + emb_p2; rq_len_c = q_common ? 72 : 36; end
-            Q_HDR:    begin rq_mode_c = SR_HDR; rq_oh_c = 16'd1 << SR_HDR; rq_addr_c = lbase + O_HDR; rq_len_c = 8; end
-            Q_G1:     begin rq_mode_c = SR_G; rq_oh_c = 16'd1 << SR_G; rq_addr_c = lbase + O_G1; rq_len_c = 144; end
-            Q_CK:     begin rq_mode_c = SR_CK; rq_oh_c = 16'd1 << SR_CK; rq_addr_c = lbase + O_CK; rq_len_c = 144; end
-            Q_CQ:     begin rq_mode_c = SR_CQ; rq_oh_c = 16'd1 << SR_CQ; rq_addr_c = lbase + O_CQ; rq_len_c = 144; end
-            Q_KG:     begin rq_mode_c = SR_KG; rq_oh_c = 16'd1 << SR_KG; rq_addr_c = lbase + O_KAP; rq_len_c = 8; end
-            Q_QKV:    begin rq_mode_c = SR_MAT; rq_oh_c = 16'd1 << SR_MAT; rq_addr_c = lbase + O_QKV; rq_len_c = W_QKV; end
-            Q_KEYS:   begin rq_mode_c = SR_K; rq_oh_c = 16'd1 << SR_K; rq_addr_c = q_kvbase; rq_len_c = pos39 + KV_KROW_W; end
-            Q_VALS:   begin rq_mode_c = SR_V; rq_oh_c = 16'd1 << SR_V; rq_addr_c = q_kvbase + KV_V_OFF; rq_len_c = pos36 + 19'd36; end
-            Q_WO:     begin rq_mode_c = SR_MAT; rq_oh_c = 16'd1 << SR_MAT; rq_addr_c = lbase + O_WO; rq_len_c = W_WO; end
-            Q_G2:     begin rq_mode_c = SR_G; rq_oh_c = 16'd1 << SR_G; rq_addr_c = lbase + O_G2; rq_len_c = 144; end
-            Q_W13:    begin rq_mode_c = SR_MAT; rq_oh_c = 16'd1 << SR_MAT; rq_addr_c = lbase + O_W13; rq_len_c = W_W13; end
-            Q_W2:     begin rq_mode_c = SR_MAT; rq_oh_c = 16'd1 << SR_MAT; rq_addr_c = lbase + O_W2; rq_len_c = W_W2; end
-            Q_G3:     begin rq_mode_c = SR_G; rq_oh_c = 16'd1 << SR_G; rq_addr_c = A_G3; rq_len_c = 144; end
-            Q_CLSC:   begin rq_mode_c = SR_MAT; rq_oh_c = 16'd1 << SR_MAT; rq_addr_c = A_CLS_C; rq_len_c = W_CLSC; end
-            Q_CLSR:   begin rq_mode_c = SR_MAT; rq_oh_c = 16'd1 << SR_MAT; rq_addr_c = A_CLS_R; rq_len_c = W_CLSR; end
-            Q_NEXT:   if (nx_more) begin rq_mode_c = SR_PROMPT; rq_oh_c = 16'd1 << SR_PROMPT; rq_addr_c = A_PROMPT + q_u * 128 + ((pos + 9'd1) >> 1); rq_len_c = 1; end
+            Q_PLEN:   begin rq_mode_c = SR_PLEN; rq_oh_c = 16'd1 << SR_PLEN; rqa_addr_c = A_PLEN; rqa_len_c = 4; end
+            Q_TOK0:   begin rq_mode_c = SR_PROMPT; rq_oh_c = 16'd1 << SR_PROMPT; rqa_addr_c = A_PROMPT + q_u * 128; rqa_len_c = 1; end
+            Q_ROT:    begin rq_mode_c = SR_ROT; rq_oh_c = 16'd1 << SR_ROT; rqa_addr_c = A_ROT + pos24; rqa_len_c = 24; end
+            Q_FHDR:   begin rq_mode_c = SR_FHDR; rq_oh_c = 16'd1 << SR_FHDR; rqa_addr_c = A_HDR; rqa_len_c = 4; end
+            Q_GE:     begin rq_mode_c = SR_G; rq_oh_c = 16'd1 << SR_G; rqa_addr_c = A_GE; rqa_len_c = 144; end
+            Q_EMBM:   begin rq_mode_c = SR_EMBM; rq_oh_c = 16'd1 << SR_EMBM; rqa_addr_c = q_chunk_r + q_r[9:2]; rqa_len_c = 1; end
+            Q_EMB:    begin rq_mode_c = SR_EMB; rq_oh_c = 16'd1 << SR_EMB; rqa_addr_c = emb_p1 + emb_p2; rqa_len_c = q_common ? 72 : 36; end
+            Q_HDR:    begin rq_mode_c = SR_HDR; rq_oh_c = 16'd1 << SR_HDR; rqa_addr_c = lbase + O_HDR; rqa_len_c = 8; end
+            Q_G1:     begin rq_mode_c = SR_G; rq_oh_c = 16'd1 << SR_G; rqa_addr_c = lbase + O_G1; rqa_len_c = 144; end
+            Q_CK:     begin rq_mode_c = SR_CK; rq_oh_c = 16'd1 << SR_CK; rqa_addr_c = lbase + O_CK; rqa_len_c = 144; end
+            Q_CQ:     begin rq_mode_c = SR_CQ; rq_oh_c = 16'd1 << SR_CQ; rqa_addr_c = lbase + O_CQ; rqa_len_c = 144; end
+            Q_KG:     begin rq_mode_c = SR_KG; rq_oh_c = 16'd1 << SR_KG; rqb_addr_c = lbase + O_KAP; rqb_len_c = 8; end
+            Q_QKV:    begin rq_mode_c = SR_MAT; rq_oh_c = 16'd1 << SR_MAT; rqb_addr_c = lbase + O_QKV; rqb_len_c = W_QKV; end
+            Q_KEYS:   begin rq_mode_c = SR_K; rq_oh_c = 16'd1 << SR_K; rqb_addr_c = q_kvbase; rqb_len_c = pos39 + KV_KROW_W; end
+            Q_VALS:   begin rq_mode_c = SR_V; rq_oh_c = 16'd1 << SR_V; rqb_addr_c = q_kvbase + KV_V_OFF; rqb_len_c = pos36 + 19'd36; end
+            Q_WO:     begin rq_mode_c = SR_MAT; rq_oh_c = 16'd1 << SR_MAT; rqb_addr_c = lbase + O_WO; rqb_len_c = W_WO; end
+            Q_G2:     begin rq_mode_c = SR_G; rq_oh_c = 16'd1 << SR_G; rqb_addr_c = lbase + O_G2; rqb_len_c = 144; end
+            Q_W13:    begin rq_mode_c = SR_MAT; rq_oh_c = 16'd1 << SR_MAT; rqb_addr_c = lbase + O_W13; rqb_len_c = W_W13; end
+            Q_W2:     begin rq_mode_c = SR_MAT; rq_oh_c = 16'd1 << SR_MAT; rqb_addr_c = lbase + O_W2; rqb_len_c = W_W2; end
+            Q_G3:     begin rq_mode_c = SR_G; rq_oh_c = 16'd1 << SR_G; rqb_addr_c = A_G3; rqb_len_c = 144; end
+            Q_CLSC:   begin rq_mode_c = SR_MAT; rq_oh_c = 16'd1 << SR_MAT; rqb_addr_c = A_CLS_C; rqb_len_c = W_CLSC; end
+            Q_CLSR:   begin rq_mode_c = SR_MAT; rq_oh_c = 16'd1 << SR_MAT; rqb_addr_c = A_CLS_R; rqb_len_c = W_CLSR; end
+            Q_NEXT:   if (nx_more) begin rq_mode_c = SR_PROMPT; rq_oh_c = 16'd1 << SR_PROMPT; rqb_addr_c = A_PROMPT + q_u * 128 + ((pos + 9'd1) >> 1); rqb_len_c = 1; end
             default: ;
         endcase
     end
@@ -1975,7 +1976,8 @@ module llm_engine (
     // and no stream is out; one LUT, so rd_addr, rd_len and sr_mode load from registers on it
     wire rq_go = !rq_oh[SR_NONE] && !q_issued && !q_hold && !sd_busy_r;
     always @(posedge clk) begin
-        rq_mode <= rq_mode_c; rq_oh <= rq_oh_c; rq_addr <= rq_addr_c; rq_len <= rq_len_c;
+        rq_mode <= rq_mode_c; rq_oh <= rq_oh_c;
+        rq_addr_a <= rqa_addr_c; rq_addr_b <= rqb_addr_c; rq_len_a <= rqa_len_c; rq_len_b <= rqb_len_c;
         nx_last <= (pos + 8'd1 == steps);
         nxw_step <= (q_u == U - 1) && !nx_last;              // Q_NEXTW: the last user, not the last position
         pos1 <= pos + 9'd1; plen_q <= plen[q_u];
@@ -1988,12 +1990,13 @@ module llm_engine (
     task automatic go_to(input [5:0] st);
         begin q_state <= st; q_hold <= 1'b1; end
     endtask
-    task automatic stream_done;
-        begin q_issued <= 1'b0; q_hold <= 1'b1; end
+    task automatic stream_done;          // (q_issued is cleared below, on q_ready, for every state)
+        begin q_hold <= 1'b1; end
     endtask
     task automatic issue_rq;
         begin
-            rd_go <= 1'b1; rd_addr <= rq_addr; rd_len <= rq_len; sr_mode <= rq_mode; sr_oh <= rq_oh; q_issued <= 1'b1;
+            rd_go <= 1'b1; rd_addr <= rq_addr_a | rq_addr_b; rd_len <= rq_len_a | rq_len_b; sr_mode <= rq_mode; sr_oh <= rq_oh;
+            q_issued <= 1'b1;
             if (rq_oh[SR_MAT]) begin
                 mat_rows <= rqm_rows; mat_rw <= rqm_rw; mat_rwm1 <= rqm_rw - 7'd1; dp_int8 <= rqm_int8;
                 dp_region <= rqm_reg; dp_kind <= K_MAT; pp_mode <= rqm_pp;
@@ -2015,9 +2018,10 @@ module llm_engine (
         q_hold <= 1'b0;
         rd_go <= 1'b0; nu_go <= 1'b0; eu_go <= 1'b0; sm_go <= 1'b0; dv_go <= 1'b0; ao_go <= 1'b0; kw_go <= 1'b0;
         ckpt <= 1'b0; tok_valid <= 1'b0;
+        if (q_issued && q_ready) q_issued <= 1'b0;
         if (rq_go && !reset) issue_rq();
         if (reset) begin
-            go_to(Q_IDLE); running <= 1'b0; stream_done(); sr_mode <= SR_NONE; sr_oh <= 16'd1 << SR_NONE;
+            go_to(Q_IDLE); running <= 1'b0; q_issued <= 1'b0; stream_done(); sr_mode <= SR_NONE; sr_oh <= 16'd1 << SR_NONE;
         end else case (q_state)
             Q_IDLE: if (start) begin
                 running <= 1'b1; steps <= nsteps; pos <= 0; pos24 <= 0; pos36 <= 0; pos39 <= 0;
