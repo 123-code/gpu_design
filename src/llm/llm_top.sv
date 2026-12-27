@@ -150,9 +150,11 @@ module llm_top #(
     reg [5:0]  l_wi;                     // word being gathered
     reg [1:0]  l_bi;                     // byte within it
     reg [31:0] l_acc;
-    reg [5:0]  l_ri;                     // word being written
+    reg [5:0]  l_ri, l_ri1;              // word being written, and the one after
     reg        reply_k, reply_d, was_running, wrote;
-    always @(posedge sys_clk) l_word <= lbuf[wr_next && !running ? l_ri + 6'd1 : l_ri];
+    reg        sd_busy_t;                // the controller's busy, a cycle late (it holds a request made on a stale one)
+    always @(posedge sys_clk) sd_busy_t <= sd_busy || reset;
+    always @(posedge sys_clk) l_word <= lbuf[wr_next && !running ? l_ri1 : l_ri];
     always @(posedge sys_clk) begin
         l_wr_go <= 1'b0; e_start <= 1'b0; reply_k <= 1'b0; reply_d <= 1'b0;
         was_running <= running;
@@ -178,13 +180,13 @@ module llm_top #(
                 if (l_bi == 2'd3) begin
                     lbuf[l_wi] <= {rx_byte, l_acc[31:8]};
                     l_wi <= l_wi + 6'd1;
-                    if (l_wi == 6'd63) begin c_state <= C_WRITE; l_ri <= 0; wrote <= 1'b0; end
+                    if (l_wi == 6'd63) begin c_state <= C_WRITE; l_ri <= 0; l_ri1 <= 6'd1; wrote <= 1'b0; end
                 end
             end
             C_WRITE: begin
-                if (wr_next) l_ri <= l_ri + 6'd1;
-                if (!wrote && !sd_busy && sd_init) begin l_wr_go <= 1'b1; wrote <= 1'b1; end
-                else if (wrote && !l_wr_go && !sd_busy) begin reply_k <= 1'b1; c_state <= C_IDLE; end
+                if (wr_next) begin l_ri <= l_ri1; l_ri1 <= l_ri1 + 6'd1; end
+                if (!wrote && !sd_busy_t && sd_init) begin l_wr_go <= 1'b1; wrote <= 1'b1; end
+                else if (wrote && !l_wr_go && !sd_busy_t) begin reply_k <= 1'b1; c_state <= C_IDLE; end
             end
             C_STEPS: if (rx_valid) begin e_steps <= rx_byte; c_state <= C_RUN; end
             C_RUN: if (sd_init && !running) begin e_start <= 1'b1; c_state <= C_IDLE; end

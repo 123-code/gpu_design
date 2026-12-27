@@ -127,8 +127,23 @@ module llm_sdram #(
         end
     endfunction
     reg [3:0]  bmask, wmask;             // the burst at ptr's words; the one being written's
+    reg [3:0]  bmask_pre;                // in_run(ptr, first, last), a cycle late (valid in S_WAIT's last cycle)
+    reg [18:0] run_n;                    // the run's length; last is worked out from it in S_WAIT
+    always @(posedge clk) bmask_pre <= in_run(ptr, first, last);
     wire       w_beat0 = (state == S_RUN) && (slot == 2'd0) && we_run && bmask[0];
-    assign wr_next = w_beat0 || (wactive && wmask[wbeat]);
+    // wr_next is a register: the same function of the state as w_beat0 || (wactive && wmask[wbeat]),
+    // worked out a cycle ahead (checked against that in simulation), so the engine's and the
+    // loader's next read address are a LUT or two after a register
+    reg        wr_next_r;
+    assign wr_next = wr_next_r;
+`ifndef SYNTH
+    always @(posedge clk) if (!reset && state != S_INIT && wr_next_r != (w_beat0 || (wactive && wmask[wbeat])))
+        $error("llm_sdram: wr_next predicted wrong");
+`endif
+    // the scheme needs S_WAIT to last 3 cycles or more (last, then bmask_pre, then the first beat)
+    generate if (T_RCD < 3) begin : t_rcd_check
+        initial $error("llm_sdram: T_RCD must be 3 or more");
+    end endgenerate
 
     // read capture: beat k of a READ driven at edge E is sampled at E + CL + CAP + k.
     // It is marked at index CL + CAP - 1 + k when the READ goes out, and sampled
@@ -144,7 +159,7 @@ module llm_sdram #(
             cmd <= C_NOP; dq_oe <= 1'b0; sdram_dqm <= 4'b1111; sdram_ba <= 2'd0; sdram_addr <= 11'd0;
             ref_cnt <= 11'd0; owed <= 4'd0; ref_left <= 4'd0; resume <= 1'b0;
             we_run <= 1'b0; ptr <= 21'd0; first <= 21'd0; last <= 21'd0; slot <= 2'd0; open <= 1'b0; more <= 1'b0;
-            wbeat <= 2'd0; wactive <= 1'b0; wword <= 21'd0;
+            wbeat <= 2'd0; wactive <= 1'b0; wword <= 21'd0; wr_next_r <= 1'b0;
             rp_v <= {PIPE{1'b0}}; rd_valid <= 1'b0; pend <= 1'b0;
         end else begin
             if (go_now && state != S_IDLE) begin
@@ -168,6 +183,13 @@ module llm_sdram #(
             rp_v <= rp_v >> 1;
             for (i = 0; i < PIPE - 1; i = i + 1) rp_w[i] <= rp_w[i + 1];
 
+            // ---- wr_next for the next cycle: S_WAIT's last cycle (beat 0 of the first burst),
+            // slot 3 before another burst (its beat 0), slot 0 (beat 1), beats 1 and 2 (beats 2, 3)
+            wr_next_r <= (state == S_WAIT && cnt >= T_RCD - 1 && we_run && bmask_pre[0])
+                      || (state == S_RUN && slot == 2'd3 && more && we_run && bmask[0])
+                      || (state == S_RUN && slot == 2'd0 && we_run && bmask[1])
+                      || (wactive && wbeat == 2'd1 && wmask[2])
+                      || (wactive && wbeat == 2'd2 && wmask[3]);
             // ---- write data: the beats after a WRITE
             if (wactive) begin
                 wword <= wword + 21'd1;
@@ -201,7 +223,7 @@ module llm_sdram #(
                         pend   <= 1'b0;
                         we_run <= req_we;
                         first  <= req_a;
-                        last   <= req_a + req_n - 21'd1;
+                        run_n  <= req_n;
                         ptr    <= {req_a[20:2], 2'b00};
                         cmd    <= C_ACT;
                         sdram_ba   <= req_a[9:8];
@@ -215,9 +237,12 @@ module llm_sdram #(
                     end
                 end
 
-                S_WAIT: if (cnt >= T_RCD - 1) begin           // the READ/WRITE goes out at ACT + T_RCD
-                    bmask <= in_run(ptr, first, last);
-                    slot <= 2'd0; state <= S_RUN;
+                S_WAIT: begin
+                    last <= first + {2'd0, run_n} - 21'd1;    // (the same value again on a resume)
+                    if (cnt >= T_RCD - 1) begin               // the READ/WRITE goes out at ACT + T_RCD
+                        bmask <= bmask_pre;
+                        slot <= 2'd0; state <= S_RUN;
+                    end
                 end
 
                 // one READ or WRITE every 4 cycles; the next row is opened in slot 1
