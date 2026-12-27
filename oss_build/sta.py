@@ -185,9 +185,14 @@ class Design:
                     port = "CLKA" if re.match(r"(ADA|DIA|WREA|CEA|RESETA|BLKSELA)", pin) and "CLKA" in c["connections"] else clk
                     s = self.t["bram", "clka_reseta_set"] if pin.startswith("RESET") else self.t["bram", "clka_ada_set"]
                     yield self.clock(name, port), name, pin, net, s
-                elif kind.startswith("MULT") and any(str(v)[-1:] == "1" for k, v in c["parameters"].items() if k.startswith(("AREG", "BREG", "A0REG"))):
-                    if re.fullmatch(r"[ABCD]\d+", pin):
+                elif kind.startswith("MULT") and re.fullmatch(r"[ABCD]\d+", pin):
+                    # a registered input ends here; an unregistered one of a multiplier with an
+                    # output register goes through the multiplier into it
+                    on = lambda r: str(c["parameters"].get(r, "0"))[-1:] == "1"
+                    if on(pin[0] + "REG") or on(pin[0] + "0REG"):
                         yield self.clock(name, clk), name, pin, net, DSP_REG
+                    elif on("OUT_REG"):
+                        yield self.clock(name, clk), name, pin, net, self.dsp + DSP_REG
                 elif kind in ("OBUF", "IOBUF") and pin in ("I", "OEN"):
                     yield "(pin)", name, pin, net, 0.
 

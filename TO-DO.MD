@@ -137,11 +137,23 @@ the simulated chip (`make sim-llm`). Next:
    time and the data's way back. If the board reads wrong words where the
    simulation is right, start here: drive `O_sdram_clk` from the system PLL's
    unused `CLKOUTP`, whose phase can be set (`PSDA_SEL`).
-3. **The language model without a host in the loop.** `make sim-llm` writes
-   stories on the simulated chip, but a host program does the steps that work
-   element by element (norms, rotary rotation, softmax, SiLU, scaling). On a
-   board that is 53 KB over the UART per word, 4.6 s. As kernels on the cores,
-   only the words would cross.
+3. **The decode engine on a board.** `src/llm/llm_engine.sv` runs stories15M
+   for 8 users with no host, bit for bit against `software/llm_int.py`
+   (`make sim-llm-engine`), and `PACK=1 bash oss_build/build_llm.sh` makes its
+   bitstream, at 81 MHz. Every path closes at 84.5 MHz at the slow corner if a
+   multiplier without registers takes the 4 ns `oss_build/sta.py` assumes; at
+   6 ns it would be 72.9, and 67.5 MHz (`llm_top` FBDIV 4, IDIV 1) the setting
+   (docs/blackwell.md "A decode engine with no host"). Not done: a host script
+   for `llm_top`'s UART protocol (load the image with 'W', start with 'S',
+   print the 'T' words; `software/llm_engine.py` already builds the image,
+   which takes about 7 minutes at 115200 baud), and a run. Then 108 MHz, where
+   the SDRAM is the only limit (518 tokens/s against 388 at 81): the slowest
+   paths are the stream request's length and address, the norm's multiply and
+   the softmax weights. The four shared multipliers have no registers of their
+   own, so their timing, which nobody has, is in every path through them:
+   their own input and output registers would take it out, at a cycle more for
+   each unit that uses them. The SDRAM's pins (item 2) matter more at 81-108
+   MHz than at 54.
 4. **Bigger tensor-core kernels.** --tc code is larger than FMAC code, which
    put deep models past the 256-word ROM (fuzz rejected ~1 in 4); since Dec 2026
    they run as segments (above). Folding the peeled first MMA into the loop
@@ -173,3 +185,21 @@ Gotchas from this round:
   one-pass flow happened to optimize them away. Compare and subtract instead.
 - yosys 0.72 dies in `fsm_extract` on this design (an internal assertion).
   0.71 is fine.
+- nextpnr's Fmax leaves out paths through 1-3 input LUTs, block RAM outputs
+  and multipliers: on the decode engine it said 121.8 MHz where every path
+  closed at 70.9. Time with `oss_build/sta.py`.
+- Placement is a cliff, not a slope. The engine at 13,878 LUT4 / 8,804 DFF
+  placed with all three seeds tried; at 14,091 / 9,296 none did (a DFFE it
+  could not legalize). Moving 1,400 flops into the multipliers' own registers
+  (MULT9X9 AREG, BREG, OUT_REG; yosys, nextpnr and gowin_pack all take them)
+  brought it back.
+- yosys keeps a big FSM binary unless the register says
+  `(* fsm_encoding = "one-hot" *)`, and a state register loaded from another
+  register is no FSM at all: its decodes are LUTs again (the engine's stream
+  mode, now kept one-hot by hand).
+- `(* no_rw_check *)` on a block RAM that never reads a word in the cycle it
+  writes it, or yosys adds bypass logic: 2,650 flops in the engine.
+- nextpnr counts a MULT18X18 as two MULT9X9 sites and a MULT36X36 as eight;
+  placements stall well before all 96 are used.
+- The engine's SDRAM controller dropped a request that came in the cycle a
+  refresh started. `make sim-llm-sdram` now aims 16 at that cycle.

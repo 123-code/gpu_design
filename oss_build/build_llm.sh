@@ -2,7 +2,9 @@
 # Synthesize, place and route the decode engine's board (src/llm/llm_top.sv)
 # for the Tang Nano 20K and time every path with oss_build/sta.py.
 #
-#   bash oss_build/build_llm.sh              # FREQ=108 (MHz) by default
+#   bash oss_build/build_llm.sh              # FREQ=108 (MHz) by default: nextpnr's target,
+#                                            # above the 81 MHz llm_top's PLL makes, so the
+#                                            # placer works for the paths sta.py then times
 #   PACK=1 bash oss_build/build_llm.sh       # also write oss_build/llm.fs
 #
 # Tools as for build_board.sh: YOSYS (0.71, not 0.72), NEXTPNR (nextpnr-himbaechel).

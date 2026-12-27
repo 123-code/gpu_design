@@ -354,6 +354,40 @@ module llm_engine (
     reg [8:0]  mw_mlen;
     reg [12:0] mw_row;
     reg [10:0] mw_crow;                  // rows left in the chunk
+    // the headers', kv gains' and prompt lengths' words, written a cycle after they come, from
+    // registered copies of the word, its number and the mode: their decode and its long enable
+    // wires get a cycle each. They are read only after their stream, whose end the sequencer
+    // sees two cycles after the last word (q_ready is registered).
+    reg        hw_v, hw_hdr, hw_fhdr, hw_kg, hw_plen;
+    reg [31:0] hw_d;
+    reg [2:0]  hw_n;
+    always @(posedge clk) begin
+        hw_v <= rd_valid && !rd_go && !reset; hw_d <= rd_data; hw_n <= sr_n[2:0];
+        hw_hdr <= sr_oh[SR_HDR]; hw_fhdr <= sr_oh[SR_FHDR]; hw_kg <= sr_oh[SR_KG]; hw_plen <= sr_oh[SR_PLEN];
+        if (hw_v) begin
+            // header: bytes 0..16 of the layer's block (the fixed shifts are not kept)
+            if (hw_hdr) begin
+                case (hw_n)
+                    3'd0: begin shk <= hw_d[7:0]; shv <= hw_d[15:8]; shq <= hw_d[23:16]; shwo <= hw_d[31:24]; end
+                    3'd1: begin shg <= hw_d[7:0]; shw <= hw_d[15:8]; shw2 <= hw_d[23:16]; end
+                    3'd2: begin n1s2 <= hw_d[7:0]; n2s2 <= hw_d[23:16]; end
+                    3'd3: EK <= hw_d[31:24] - 8'd16;
+                    3'd4: EV <= hw_d[7:0] - 8'd16;
+                    default: ;
+                endcase
+            end
+            // (FHDR is 4 words, KG 8: a word's low bits are enough)
+            if (hw_fhdr && hw_n[1:0] == 0) begin n3s2 <= hw_d[15:8]; shc <= hw_d[23:16]; shr <= hw_d[31:24]; end
+            if (hw_fhdr && hw_n[1:0] == 1) begin shec <= hw_d[7:0]; sher <= hw_d[15:8]; end
+            // kap at words 0..2, Go at 4..6
+            if (hw_kg)
+                for (int k = 0; k < 3; k = k + 1) begin
+                    if (hw_n == k) begin kap[2 * k] <= hw_d[15:0]; kap[2 * k + 1] <= hw_d[31:16]; end
+                    if (hw_n == k + 4) begin go_[2 * k] <= hw_d[15:0]; go_[2 * k + 1] <= hw_d[31:16]; end
+                end
+            if (hw_plen) begin plen[2 * hw_n[1:0]] <= hw_d[8:0]; plen[2 * hw_n[1:0] + 1] <= hw_d[24:16]; end
+        end
+    end
     // the next chunk's rows and multiplier words, registered from the rows left after this one
     // (mw_rem = mat_rows - mw_row - 1; it changes once a row, 36 or more cycles apart), and the
     // first chunk's from mat_rows (set 2+ cycles before the stream's rd_go)
@@ -401,20 +435,7 @@ module llm_engine (
             cw_t <= 0; cw_j <= 0; sr_h <= 0; sr_c <= 0;
         end else if (rd_valid) begin
             sr_n <= sr_n + 19'd1;
-            // header: bytes 0..16 of the layer's block (the fixed shifts are not kept)
-            if (sr_oh[SR_HDR]) begin
-                case (sr_n[2:0])
-                    3'd0: begin shk <= rd_data[7:0]; shv <= rd_data[15:8]; shq <= rd_data[23:16]; shwo <= rd_data[31:24]; end
-                    3'd1: begin shg <= rd_data[7:0]; shw <= rd_data[15:8]; shw2 <= rd_data[23:16]; end
-                    3'd2: begin n1s2 <= rd_data[7:0]; n2s2 <= rd_data[23:16]; end
-                    3'd3: EK <= rd_data[31:24] - 8'd16;
-                    3'd4: EV <= rd_data[7:0] - 8'd16;
-                    default: ;
-                endcase
-            end
-            // (FHDR is 4 words, KG 8: their word's low bits are enough)
-            if (sr_oh[SR_FHDR] && sr_n[1:0] == 0) begin n3s2 <= rd_data[15:8]; shc <= rd_data[23:16]; shr <= rd_data[31:24]; end
-            if (sr_oh[SR_FHDR] && sr_n[1:0] == 1) begin shec <= rd_data[7:0]; sher <= rd_data[15:8]; end
+            // (the headers, kv gains and prompt lengths: below, a cycle late)
             // 16-bit gains: word k (gains 2k, 2k+1) to A (k even) or B (k odd), at 256 + k/2
             if (sr_oh[SR_G]) begin
                 cka_we <= !sr_n[0]; ckb_we <= sr_n[0];
@@ -422,17 +443,7 @@ module llm_engine (
             end
             if (sr_oh[SR_CK]) begin cka_we <= 1'b1; ckq_waddr <= sr_n[8:0]; ckq_wdata <= rd_data; end
             if (sr_oh[SR_CQ]) begin ckb_we <= 1'b1; ckq_waddr <= sr_n[8:0]; ckq_wdata <= rd_data; end
-            if (sr_oh[SR_KG]) begin
-                // kap at words 0..2, Go at 4..6
-                for (int k = 0; k < 3; k = k + 1) begin
-                    if (sr_n[2:0] == k) begin kap[2 * k] <= rd_data[15:0]; kap[2 * k + 1] <= rd_data[31:16]; end
-                    if (sr_n[2:0] == k + 4) begin go_[2 * k] <= rd_data[15:0]; go_[2 * k + 1] <= rd_data[31:16]; end
-                end
-            end
             if (sr_oh[SR_ROT]) rot[sr_n[4:0]] <= {rd_data[27:16], rd_data[11:0]};
-            if (sr_oh[SR_PLEN]) begin
-                plen[2 * sr_n[1:0]] <= rd_data[8:0]; plen[2 * sr_n[1:0] + 1] <= rd_data[24:16];
-            end
             if (sr_oh[SR_PROMPT]) sr_prompt_row <= sr_prompt_half[0] ? rd_data[28:16] : rd_data[12:0];
             if (sr_oh[SR_EMBM]) eu_M <= rd_data[8 * sr_m_byte +: 8];
             if (sr_oh[SR_EMB]) begin
@@ -579,12 +590,18 @@ module llm_engine (
     // each; in simulation, the same three registers here
     wire [NDSP * 8 * 18 - 1:0] p3_flat;
 `ifdef SYNTH
+    // user 0's inputs come through a mux (the queries, a head's softmax weights or XB): it ends at
+    // a register here, which its 8 multipliers take as B unregistered (B through the multiplier
+    // into its output register: the same cycle as the others)
+    reg [71:0] x2_0_q;
+    always @(posedge clk) x2_0_q <= x2_df[71:0];
     genvar gpi, gpj;
     for (gpi = 0; gpi < NDSP; gpi = gpi + 1) begin : pu
         for (gpj = 0; gpj < 8; gpj = gpj + 1) begin : pj
-            MULT9X9 #(.AREG(1'b1), .BREG(1'b1), .OUT_REG(1'b1), .PIPE_REG(1'b0), .ASIGN_REG(1'b0),
+            MULT9X9 #(.AREG(1'b1), .BREG(gpi == 0 ? 1'b0 : 1'b1), .OUT_REG(1'b1), .PIPE_REG(1'b0), .ASIGN_REG(1'b0),
                       .BSIGN_REG(1'b0), .SOA_REG(1'b0), .MULT_RESET_MODE("SYNC")) m (
-                .A(w2_df[9 * gpj +: 9]), .B(x2_df[9 * (8 * gpi + gpj) +: 9]), .SIA(9'd0), .SIB(9'd0),
+                .A(w2_df[9 * gpj +: 9]), .B(gpi == 0 ? x2_0_q[9 * gpj +: 9] : x2_df[9 * (8 * gpi + gpj) +: 9]),
+                .SIA(9'd0), .SIB(9'd0),
                 .ASIGN(1'b1), .BSIGN(1'b1), .ASEL(1'b0), .BSEL(1'b0), .CE(1'b1), .CLK(clk), .RESET(1'b0),
                 .DOUT(p3_flat[18 * (8 * gpi + gpj) +: 18]), .SOA(), .SOB());
         end

@@ -4,8 +4,11 @@
 // ============================================================================
 // Tang Nano 20K top for the decode engine: stories15M for 8 users, alone.
 //
-// 27 MHz crystal -> rPLL -> CLK_HZ: 108 MHz by default (27 x 4; VCO 864 MHz), or e.g.
-// 81 MHz with FBDIV 2 (VCO 648). The engine and its SDRAM controller run on it;
+// 27 MHz crystal -> rPLL -> CLK_HZ: 81 MHz by default (27 x 3 / 1; VCO 648 MHz). Every path of
+// oss_build/build_llm.sh's routed design closes at 84.5 MHz at the slow corner (oss_build/sta.py)
+// if a multiplier without registers takes the 4 ns sta.py assumes; at 6 ns it would be 72.9, and
+// 67.5 MHz (FBDIV 4, IDIV 1, CLK_HZ 67500000) would be the setting. 108 MHz (FBDIV 3) is what the
+// SDRAM's bandwidth allows. The engine and its SDRAM controller run on it;
 // the SDRAM gets the inverted clock, as in src/top.sv (the pins' timing is not
 // checked by any tool here).
 //
@@ -18,9 +21,10 @@
 // LEDs (active low): 0 SDRAM ready, 1 running, 2 a word went out.
 // ============================================================================
 module llm_top #(
-    parameter CLK_HZ = 108000000,
+    parameter CLK_HZ = 81000000,
     parameter BAUD   = 115200,
-    parameter FBDIV  = 3,                // 27 MHz x (FBDIV + 1)
+    parameter FBDIV  = 2,                // 27 MHz x (FBDIV + 1) / (IDIV + 1)
+    parameter IDIV   = 0,
     parameter ODIV   = 8,                // VCO = CLKOUT x ODIV (500..1250 MHz)
     parameter SDRAM_INIT = CLK_HZ / 5000,    // 200 us
     parameter T_REFI = CLK_HZ / 72000        // a refresh every 13.9 us (the SDRAM wants < 15.6)
@@ -44,7 +48,7 @@ module llm_top #(
     wire sys_clk, lock;
 `ifdef SYNTH
     rPLL #(
-        .FCLKIN("27"), .IDIV_SEL(0), .FBDIV_SEL(FBDIV), .ODIV_SEL(ODIV),
+        .FCLKIN("27"), .IDIV_SEL(IDIV), .FBDIV_SEL(FBDIV), .ODIV_SEL(ODIV),
         .DYN_IDIV_SEL("false"), .DYN_FBDIV_SEL("false"), .DYN_ODIV_SEL("false"),
         .PSDA_SEL("0000"), .DYN_DA_EN("false"), .DUTYDA_SEL("1000"),
         .CLKOUT_FT_DIR(1'b1), .CLKOUTP_FT_DIR(1'b1), .CLKOUT_DLY_STEP(0), .CLKOUTP_DLY_STEP(0),
