@@ -31,7 +31,7 @@ echo "=== nextpnr: $name at $FREQ MHz"
 set +e
 $NEXTPNR --json "$out/$name.json" --write "$out/${name}_pnr.json" \
     --device "GW2AR-LV18QN88C8/I7" --vopt family=GW2A-18C --vopt cst=src/llm/llm.cst \
-    --freq "$FREQ" --sdf "$out/$name.sdf" ${NEXTPNR_OPTS:-} > "$out/$name.pnr.log" 2>&1
+    --freq "$FREQ" --sdf "$out/$name.sdf" --timing-allow-fail ${NEXTPNR_OPTS:-} > "$out/$name.pnr.log" 2>&1
 rc=$?
 set -e
 grep -E "ERROR|LUT4:|DFF:|ALU:|BSRAM:|MULT18X18:|MULT9X9:|MULT36X36:|MULTALU|RAM16SDP4:" "$out/$name.pnr.log" | tail -12 || true

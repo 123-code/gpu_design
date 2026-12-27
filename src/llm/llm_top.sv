@@ -4,9 +4,10 @@
 // ============================================================================
 // Tang Nano 20K top for the decode engine: stories15M for 8 users, alone.
 //
-// 27 MHz crystal -> rPLL -> 108 MHz (27 x 4; VCO 864 MHz). The engine and its
-// SDRAM controller run on it; the SDRAM gets the inverted clock, as in
-// src/top.sv (the pins' timing at 108 MHz is not checked by any tool here).
+// 27 MHz crystal -> rPLL -> CLK_HZ: 108 MHz by default (27 x 4; VCO 864 MHz), or e.g.
+// 81 MHz with FBDIV 2 (VCO 648). The engine and its SDRAM controller run on it;
+// the SDRAM gets the inverted clock, as in src/top.sv (the pins' timing is not
+// checked by any tool here).
 //
 // UART (115200 8N1 unless BAUD says otherwise), the PC talks first:
 //   'W' a0 a1 a2 then 256 bytes   write 64 words at word address a (each
@@ -21,7 +22,8 @@ module llm_top #(
     parameter BAUD   = 115200,
     parameter FBDIV  = 3,                // 27 MHz x (FBDIV + 1)
     parameter ODIV   = 8,                // VCO = CLKOUT x ODIV (500..1250 MHz)
-    parameter SDRAM_INIT = 21600         // 200 us
+    parameter SDRAM_INIT = CLK_HZ / 5000,    // 200 us
+    parameter T_REFI = CLK_HZ / 72000        // a refresh every 13.9 us (the SDRAM wants < 15.6)
 ) (
     input  wire        clk,
     input  wire        uart_rx_in,
@@ -72,7 +74,7 @@ module llm_top #(
     reg         l_wr_go;
     reg  [20:0] l_wr_addr;
     wire        running;
-    llm_sdram #(.INIT_CYCLES(SDRAM_INIT)) u_sdram (
+    llm_sdram #(.INIT_CYCLES(SDRAM_INIT), .T_REFI(T_REFI)) u_sdram (
         .clk(sys_clk), .reset(reset), .init_done(sd_init), .busy(sd_busy),
         .rd_go(e_rd_go), .rd_addr(e_rd_addr), .rd_len(e_rd_len), .rd_valid(rd_valid), .rd_data(rd_data),
         .wr_go(running ? e_wr_go : l_wr_go), .wr_addr(running ? e_wr_addr : l_wr_addr),
