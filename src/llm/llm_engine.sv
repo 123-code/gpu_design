@@ -359,7 +359,8 @@ module llm_engine (
     // registered copies of the word, its number and the mode: their decode and its long enable
     // wires get a cycle each. They are read only after their stream, whose end the sequencer
     // sees two cycles after the last word (q_ready is registered).
-    reg        hw_v, hw_hdr, hw_fhdr, hw_kg, hw_plen, hw_vs, hw_vs1;
+    reg        hw_v, hw_hdr, hw_fhdr, hw_kg, hw_plen, hw_vs, hw_vs1, hw_embm;
+    reg [1:0]  hw_mb;
     reg [15:0] hw_vslo;
     reg [31:0] hw_d;
     reg [2:0]  hw_n;
@@ -367,6 +368,7 @@ module llm_engine (
         hw_v <= rd_valid && !rd_go && !reset; hw_d <= rd_data; hw_n <= sr_n[2:0];
         hw_hdr <= sr_oh[SR_HDR]; hw_fhdr <= sr_oh[SR_FHDR]; hw_kg <= sr_oh[SR_KG]; hw_plen <= sr_oh[SR_PLEN];
         hw_vs <= sr_oh[SR_K] && cw_j == 2; hw_vs1 <= cw_t[0]; hw_vslo <= sr_vs_lo;
+        hw_embm <= sr_oh[SR_EMBM]; hw_mb <= sr_m_byte;
         if (hw_v) begin
             // header: bytes 0..16 of the layer's block (the fixed shifts are not kept)
             if (hw_hdr) begin
@@ -391,6 +393,7 @@ module llm_engine (
             if (hw_plen) begin plen[2 * hw_n[1:0]] <= hw_d[8:0]; plen[2 * hw_n[1:0] + 1] <= hw_d[24:16]; end
             // a key row's word 2: its position's value scales (read at the position's last score, 40+ cycles on)
             if (hw_vs) begin if (hw_vs1) vs_buf1 <= {hw_d, hw_vslo}; else vs_buf0 <= {hw_d, hw_vslo}; end
+            if (hw_embm) eu_M <= hw_d[8 * hw_mb +: 8];
         end
     end
     // the next chunk's rows and multiplier words, registered from the rows left after this one
@@ -421,6 +424,9 @@ module llm_engine (
     // loaded every cycle: d0_v, and ms_we, say when they hold a word
     always @(posedge clk) begin
         d0_word <= rd_data; d0_w <= mw_w; d0_row <= mw_row;
+        d0_t <= cw_t; d0_j <= sr_oh[SR_K] ? cw_j - 6'd3 : cw_j; d0_h <= sr_h; d0_ks <= sr_ks[8 * sr_h +: 8];
+        d0_first <= sr_oh[SR_K] ? (sr_c == 0) : sr_oh[SR_V] ? (cw_t == 0) : (mw_w == 0);
+        ckq_wdata <= rd_data; ckq_waddr <= sr_oh[SR_G] ? {1'b1, sr_n[8:1]} : sr_n[8:0];
         d0_last <= (sr_oh[SR_K] || sr_oh[SR_V]) ? (sr_c == 5) : (mw_w == mat_rwm1);
         ms_waddr <= {mw_row[10], mw_m[7:0]}; ms_wdata <= rd_data;
     end
@@ -450,13 +456,12 @@ module llm_engine (
             // 16-bit gains: word k (gains 2k, 2k+1) to A (k even) or B (k odd), at 256 + k/2
             if (sr_oh[SR_G]) begin
                 cka_we <= !sr_n[0]; ckb_we <= sr_n[0];
-                ckq_waddr <= {1'b1, sr_n[8:1]}; ckq_wdata <= rd_data;
             end
-            if (sr_oh[SR_CK]) begin cka_we <= 1'b1; ckq_waddr <= sr_n[8:0]; ckq_wdata <= rd_data; end
-            if (sr_oh[SR_CQ]) begin ckb_we <= 1'b1; ckq_waddr <= sr_n[8:0]; ckq_wdata <= rd_data; end
+            if (sr_oh[SR_CK]) cka_we <= 1'b1;
+            if (sr_oh[SR_CQ]) ckb_we <= 1'b1;
             if (sr_oh[SR_ROT]) rot[sr_n[4:0]] <= {rd_data[27:16], rd_data[11:0]};
             if (sr_oh[SR_PROMPT]) sr_prompt_row <= sr_prompt_half[0] ? rd_data[28:16] : rd_data[12:0];
-            if (sr_oh[SR_EMBM]) eu_M <= rd_data[8 * sr_m_byte +: 8];
+            // (SR_EMBM's byte, the input word's multiplier: a cycle late, below)
             if (sr_oh[SR_EMB]) begin
                 if (!sr_emb8) begin ebuf_we <= 1'b1; ebuf_waddr <= sr_n[6:0]; ebuf_wdata <= rd_data; end
                 else if (!sr_n[0]) begin
@@ -479,17 +484,14 @@ module llm_engine (
                 if (cw_j == 1) begin sr_ks[47:32] <= rd_data[15:0]; sr_vs_lo <= rd_data[31:16]; end
                 // (word 2, the values' scales: a cycle late, below)
                 if (cw_j >= 3) begin
-                    d0_v <= 1'b1; d0_t <= cw_t; d0_j <= cw_j - 6'd3; d0_h <= sr_h;
-                    for (int k = 0; k < 6; k = k + 1) if (sr_h == k) d0_ks <= sr_ks[8 * k +: 8];
-                    d0_first <= (sr_c == 0);
+                    d0_v <= 1'b1;
                     sr_c <= (sr_c == 5) ? 3'd0 : sr_c + 3'd1;
                     if (sr_c == 5) sr_h <= (sr_h == 5) ? 3'd0 : sr_h + 3'd1;
                 end
                 if (cw_j == 38) begin cw_j <= 0; cw_t <= cw_t + 8'd1; end else cw_j <= cw_j + 6'd1;
             end
             if (sr_oh[SR_V]) begin
-                d0_v <= 1'b1; d0_t <= cw_t; d0_j <= cw_j; d0_h <= sr_h;
-                d0_first <= (cw_t == 0);
+                d0_v <= 1'b1;
                 sr_c <= (sr_c == 5) ? 3'd0 : sr_c + 3'd1;
                 if (sr_c == 5) sr_h <= (sr_h == 5) ? 3'd0 : sr_h + 3'd1;
                 if (cw_j == 35) begin cw_j <= 0; cw_t <= cw_t + 8'd1; end else cw_j <= cw_j + 6'd1;
@@ -500,7 +502,7 @@ module llm_engine (
                     mw_m <= mw_m + 9'd1;
                     if (mw_m == mw_mlen - 1) mw_in_m <= 1'b0;
                 end else begin
-                    d0_v <= 1'b1; d0_first <= (mw_w == 0);
+                    d0_v <= 1'b1;
                     if (mw_w == mat_rwm1) begin
                         mw_w <= 0;
                         mw_row <= mw_row + 13'd1; mw_rem <= mw_rem - 13'd1;
@@ -792,6 +794,25 @@ module llm_engine (
     reg        q1_v, q1b_v, q2_v, q3_v, q4_v;
     reg [2:0]  q1_u, q1b_u, q2_u, q3_u, q4_u;
     reg signed [21:0] q1_lo, q1_hi;      // acc[11:0] (unsigned) * M, acc[23:12] * M
+    // their multipliers' operands, as pp_acc[0] and pp_m will hold them: on the board the multipliers'
+    // own A and B registers take them (the wire to a multiplier and the multiply get a cycle each)
+    wire        pp_ld  = res_v && dp_kind == K_MAT;
+    wire [23:0] ppa0_d = pp_ld ? acc[0][23:0] : (pp_run ? pp_acc[1] : pp_acc[0]);
+    wire [7:0]  ppm_d  = pp_ld ? ms_q[8 * res_row[1:0] +: 8] : pp_m;
+    wire signed [35:0] q1_lo_p, q1_hi_p;
+`ifdef SYNTH
+    MULT18X18 #(.AREG(1'b1), .BREG(1'b1), .OUT_REG(1'b0), .PIPE_REG(1'b0), .ASIGN_REG(1'b0), .BSIGN_REG(1'b0),
+                .SOA_REG(1'b0), .MULT_RESET_MODE("SYNC")) u_q1lo (
+        .A({6'd0, ppa0_d[11:0]}), .B({10'd0, ppm_d}), .SIA(18'd0), .SIB(18'd0), .ASIGN(1'b1), .BSIGN(1'b1),
+        .ASEL(1'b0), .BSEL(1'b0), .CE(1'b1), .CLK(clk), .RESET(1'b0), .DOUT(q1_lo_p), .SOA(), .SOB());
+    MULT18X18 #(.AREG(1'b1), .BREG(1'b1), .OUT_REG(1'b0), .PIPE_REG(1'b0), .ASIGN_REG(1'b0), .BSIGN_REG(1'b0),
+                .SOA_REG(1'b0), .MULT_RESET_MODE("SYNC")) u_q1hi (
+        .A({{6{ppa0_d[23]}}, ppa0_d[23:12]}), .B({10'd0, ppm_d}), .SIA(18'd0), .SIB(18'd0), .ASIGN(1'b1), .BSIGN(1'b1),
+        .ASEL(1'b0), .BSEL(1'b0), .CE(1'b1), .CLK(clk), .RESET(1'b0), .DOUT(q1_hi_p), .SOA(), .SOB());
+`else
+    assign q1_lo_p = $signed({1'b0, pp_acc[0][11:0]}) * $signed({1'b0, pp_m});
+    assign q1_hi_p = $signed(pp_acc[0][23:12]) * $signed({1'b0, pp_m});
+`endif
     reg [7:0]  q1_sh, q1b_sh;
     reg [3:0]  q1b_shm1;
     reg        q1c_v;
@@ -906,8 +927,8 @@ module llm_engine (
         // Q0 -> Q1: the products with the row's multiplier
         q1_u <= pp_u[2:0];
         res_pp_a <= pp_u[2:0] * 36 + pp_row[8:3];              // RES's word for Q1 (read at Q1, used at Q1b)
-        q1_lo <= $signed({1'b0, pp_acc[0][11:0]}) * $signed({1'b0, pp_m});
-        q1_hi <= $signed(pp_acc[0][23:12]) * $signed({1'b0, pp_m});
+        q1_lo <= q1_lo_p[21:0];
+        q1_hi <= q1_hi_p[21:0];
         q1_sh <= (pp_mode == P_QKV) ? (pp_blk == 0 ? shk : pp_blk == 1 ? shv : shq)
                : (pp_mode == P_W13) ? (pp_row[0] ? shw : shg)
                : (pp_mode == P_CLS) ? pp_sh : (layer_w2 ? shw2 : shwo);
@@ -1798,32 +1819,20 @@ module llm_engine (
     function automatic [9:0] kw_addr(input [2:0] u, input [1:0] part, input [5:0] n);
         kw_addr = {u, 7'd0} + ((part == 2'd1) ? 10'd36 + n : (n < 3) ? 10'd72 + n : n - 10'd3);
     endfunction
-    // the next cycle's kw_i, kw_u, kw_part (as the block below sets them), so that the addresses
-    // of word kw_i and of the one after it are registers, and wr_next only picks one
-    reg [5:0]  kw_i_n;
-    reg [2:0]  kw_u_n;
-    reg [1:0]  kw_part_n;
+    // the addresses of word kw_i and the one after it: loaded with the part's first two a cycle after
+    // kw_i is set to 0 (from kw_u and kw_part, set in the same cycle; the controller's first wr_next
+    // comes 5 or more cycles after wr_go), and stepped on each wr_next. Part 0 is words 72..74 then
+    // 0..35, part 1 is 36..71.
     reg [9:0]  ka0, ka1;
-    always @(*) begin
-        kw_i_n = kw_i; kw_u_n = kw_u; kw_part_n = kw_part;
-        if (!reset) begin
-            if (kw_go) begin kw_u_n = 0; kw_part_n = 0; kw_i_n = 0; end
-            else if (kw_busy) begin
-                if (wr_next) kw_i_n = kw_i + 6'd1;
-                if (!kw_wait && !sd_busy_r && !rd_go) kw_i_n = 0;
-                else if (kw_wait && !wr_go && !sd_busy_r) begin
-                    kw_i_n = 0;
-                    if (kw_part == 2'd1) begin
-                        kw_part_n = 0;
-                        if (kw_u != U - 1) kw_u_n = kw_u + 3'd1;
-                    end else kw_part_n = kw_part + 2'd1;
-                end
-            end
-        end
-    end
+    reg        kw_rst;
+    function automatic [9:0] ka_succ(input [9:0] a);
+        ka_succ = (a[6:0] == 7'd74) ? {a[9:7], 7'd0} : a + 10'd1;
+    endfunction
+    wire [9:0] ka_start = {kw_u, 7'd0} + ((kw_part == 2'd1) ? 10'd36 : 10'd72);
     always @(posedge clk) begin
-        ka0 <= kw_addr(kw_u_n, kw_part_n, kw_i_n);
-        ka1 <= kw_addr(kw_u_n, kw_part_n, kw_i_n + 6'd1);
+        kw_rst <= !reset && (kw_go || (kw_busy && ((!kw_wait && !sd_busy_r && !rd_go) || (kw_wait && !wr_go && !sd_busy_r))));
+        if (kw_rst) begin ka0 <= ka_start; ka1 <= ka_start + 10'd1; end
+        else if (wr_next) begin ka0 <= ka1; ka1 <= ka_succ(ka1); end
     end
     always @(*) kvw_raddr = wr_next ? ka1 : ka0;
     always @(posedge clk) begin
@@ -1869,7 +1878,7 @@ module llm_engine (
                Q_CK = 6'd12, Q_CQ = 6'd13, Q_KG = 6'd14, Q_QKV = 6'd15, Q_KW = 6'd16, Q_EMBW = 6'd17,
                Q_KEYS = 6'd18, Q_SM = 6'd19, Q_VALS = 6'd20, Q_AO = 6'd21, Q_WO = 6'd22, Q_G2 = 6'd23,
                Q_N2 = 6'd24, Q_W13 = 6'd25, Q_W2 = 6'd26, Q_G3 = 6'd27, Q_N3 = 6'd28, Q_CLSC = 6'd29,
-               Q_CLSR = 6'd30, Q_NEXT = 6'd31, Q_NEXTW = 6'd32, Q_EMBW2 = 6'd33, Q_NEXTS = 6'd34;
+               Q_CLSR = 6'd30, Q_NEXT = 6'd31, Q_NEXTW = 6'd32, Q_EMBW2 = 6'd33, Q_NEXTS = 6'd34, Q_NEXTS2 = 6'd35;
     (* fsm_encoding = "one-hot" *)
     reg [5:0]  q_state;
     reg        q_hold;                   // the first cycle after a state change or a stream: the request's registers settle
@@ -1932,7 +1941,8 @@ module llm_engine (
             default: ;
         endcase
     end
-    reg nx_more;                         // Q_NEXT: user q_u's prompt has a word after pos
+    reg nx_more;                         // Q_NEXT: user q_u's prompt has a word after pos (2 cycles after q_u)
+    reg [8:0]  pos1, plen_q;
     reg nx_last;                         // Q_NEXTW: pos is the run's last position
     // the issue: the registered request is the current state's (q_hold has given it its cycle),
     // and no stream is out; one LUT, so rd_addr, rd_len and sr_mode load from registers on it
@@ -1940,7 +1950,8 @@ module llm_engine (
     always @(posedge clk) begin
         rq_mode <= rq_mode_c; rq_oh <= rq_oh_c; rq_addr <= rq_addr_c; rq_len <= rq_len_c;
         nx_last <= (pos + 8'd1 == steps);
-        nx_more <= (pos + 9'd1 < plen[q_u]);
+        pos1 <= pos + 9'd1; plen_q <= plen[q_u];
+        nx_more <= (pos1 < plen_q);
         q_chunk_r <= q_chunk;
         emb_p1 <= q_chunk_r + q_mw;
         emb_p2 <= q_common ? mulk(q_r[9:0], 72) : mulk(q_r[9:0], 36);
@@ -2063,7 +2074,8 @@ module llm_engine (
                     end
             Q_CLSR: if (q_issued && q_ready) begin stream_done(); mark(8'd113); q_u <= 0; go_to(Q_NEXTS); end
             // ---- each user's next word: its prompt's, or the likeliest
-            Q_NEXTS: go_to(Q_NEXT);             // nx_more follows the new q_u
+            Q_NEXTS: go_to(Q_NEXTS2);           // plen_q follows the new q_u
+            Q_NEXTS2: go_to(Q_NEXT);            // nx_more follows plen_q
             Q_NEXT: if (q_hold) begin end           // its request follows nx_more
                     else if (nx_more) begin
                         if (!q_issued) begin
