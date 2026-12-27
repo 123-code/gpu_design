@@ -15,10 +15,17 @@ Usage: python3 fuzz_mlc.py [--n 50] [--seed 1] [--jobs 8] [--keep] [--tc | --str
   --stream  compile with graph_compiler --stream (Linear weights stream from
             global memory): larger layers, half of them int4
 Both flags also draw 1 to 4 users (independent inputs that share the weights).
+  --users N  draw 1 to N users instead (up to 8; also without --tc / --stream),
+            so the compiler spreads them over both cores
   --verilator  simulate with Verilator instead of Icarus: half a minute to
             build, then ~100x faster, so worth it from a few dozen cases up
   --board   simulate the streaming board (test/cfg_stream.v) instead of the
             whole chip: no tensor core, so not with --tc. Icarus only
+  --deep    4 to 8 layers instead of 1 to 3: models whose code does not fit
+            the 256-word instruction memory, which the compiler splits into
+            segments that run one after another
+  --rom N   compile as if the instruction memory held N words (graph_compiler
+            --rom-words), so even small models split into segments
 Repro one case: python3 fuzz_mlc.py --n 1 --seed <case seed> --keep (and the same --tc / --stream)
 
 The same three-way check on a model of your own:
@@ -38,6 +45,10 @@ STREAM = "--stream" in sys.argv[1:]
 FLAG = ["--tc"] if TC else ["--stream"] if STREAM else []
 BOARD = "--board" in sys.argv[1:]
 VERILATOR = "--verilator" in sys.argv[1:]
+DEEP = "--deep" in sys.argv[1:]
+ROM = int(sys.argv[sys.argv.index("--rom") + 1]) if "--rom" in sys.argv[1:] else None
+COMPILE = FLAG + (["--rom-words", str(ROM)] if ROM else [])
+MAXU = int(sys.argv[sys.argv.index("--users") + 1]) if "--users" in sys.argv[1:] else None
 VL_DIR = os.path.join(HERE, "build", "vl_mlc")
 # Verilator has no X: start every register at a random value instead
 RUN = [os.path.join(VL_DIR, "sim_vl"), "+verilator+rand+reset+2"] if VERILATOR else ["vvp", "-n", SIM]
@@ -111,7 +122,7 @@ def random_graph(seed):
         width = rng.randint(1, 100 if STREAM else 24)
         tensors["%x0"] = {"shape": [width], "data": pixels(rng, width)}
 
-    layers = rng.randint(1, 3)
+    layers = rng.randint(4, 8) if DEEP else rng.randint(1, 3)
     for i in range(layers):
         out_f = rng.randint(1, 40 if STREAM else 12)
         if STREAM and i < layers - 1 and width <= 100 and rng.random() < 0.15:
@@ -129,10 +140,10 @@ def calibrate(rng, seed, tensors, nodes):
     real frontend, so activations stay alive and bugs reach the reply. The rest
     keep a random shift to exercise saturation."""
     g = {"model_name": f"fuzz{seed}", "memory_budget_bytes": 8192, "tensors": tensors, "nodes": nodes}
-    if FLAG:                             # more users: more inputs, back to back
+    if FLAG or MAXU:                     # more users: more inputs, back to back
         r2 = random.Random(seed * 7919)
         x0 = tensors["%x0"]
-        for _ in range(r2.choice([1, 2, 3, 4, 4]) - 1):
+        for _ in range((r2.randint(1, MAXU) if MAXU else r2.choice([1, 2, 3, 4, 4])) - 1):
             x0["data"] = x0["data"] + pixels(r2, prod(x0["shape"]))
     for n in nodes:
         if n["op"] in ("Linear", "Conv2d") and rng.random() < 0.75:
@@ -205,7 +216,8 @@ def reference_one(g, x, peaks=None):
 # ---- one case ---------------------------------------------------------------
 
 def case_dir(seed):
-    return os.path.join(OUT, "".join(f[2:] for f in FLAG) + str(seed))
+    tag = "".join(f[2:] for f in FLAG) + "deep" * DEEP + (f"rom{ROM}" if ROM else "") + (f"u{MAXU}" if MAXU else "")
+    return os.path.join(OUT, tag + str(seed))
 
 
 def run_case(seed):
@@ -224,11 +236,18 @@ def run_graph(g, d, preload=False):
     if users > 1:
         ops += f" x{users}"
 
-    r = subprocess.run([COMPILER, "model.json"] + FLAG, cwd=d, capture_output=True, text=True)
+    r = subprocess.run([COMPILER, "model.json"] + COMPILE, cwd=d, capture_output=True, text=True)
     if r.returncode != 0:
         return "REJECT", ops, (r.stderr.strip().splitlines() or ["?"])[-1]
     b = os.path.join(d, "build", g["model_name"])
     subprocess.run([ASSEMBLER, b + ".asm", b + ".hex"], cwd=d, capture_output=True, check=True)
+    # a kernel split into segments: NAME.asm is segment 0, NAME.segK.asm the rest
+    segs = 1
+    while os.path.exists(f"{b}.seg{segs}.asm"):
+        subprocess.run([ASSEMBLER, f"{b}.seg{segs}.asm", f"{b}.seg{segs}.hex"], cwd=d, capture_output=True, check=True)
+        segs += 1
+    if segs > 1:
+        ops += f" [{segs} segments]"
 
     expect = [int(t, 16) for t in open(b + ".expect.hex").read().split()]
     ref = reference(g)
@@ -237,6 +256,8 @@ def run_graph(g, d, preload=False):
 
     lines = lambda f: sum(1 for _ in open(f))
     memories = ["+PRELOAD"] if preload else []
+    memories += [f"+SEGS={segs}"] + [a for k in range(1, segs)
+                 for a in (f"+PROG{k}={b}.seg{k}.hex", f"+PROG{k}_WORDS={lines(f'{b}.seg{k}.hex')}")]
     if os.path.exists(b + ".weights.hex") and lines(b + ".weights.hex"):
         n = lines(b + ".weights.hex")
         memories += [f"+WEIGHTS={b}.weights.hex", f"+WEIGHT_BYTES={n}"]

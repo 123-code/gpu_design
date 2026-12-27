@@ -17,11 +17,12 @@ REGRESS_FULL = $(REGRESS) sim-mlp2 sim-mnist-jpp-full sim-raycast sim-hdmi
 regress:        ## Run the fast self-checking testbenches; stops at the first FAIL
 	@python3 test/regress.py $(REGRESS)
 
-regress-full:   ## regress + the slow end-to-end sims + a 40-model fuzz
+regress-full:   ## regress + the slow end-to-end sims + a 50-model fuzz
 	@python3 test/regress.py $(REGRESS_FULL)
 	cd software && python3 fuzz_mlc.py --n 20 --seed 1
 	cd software && python3 fuzz_mlc.py --n 10 --seed 1 --tc
 	cd software && python3 fuzz_mlc.py --n 10 --seed 1 --stream
+	cd software && python3 fuzz_mlc.py --n 10 --seed 1 --tc --deep
 
 # Run any testbench under Verilator (the tool the job posting names) instead of
 # iverilog. Verilator is a stricter linter and much faster; --timing lets it
@@ -146,6 +147,7 @@ mlc:            ## Compile a model: export -> graph_compiler -> asm -> hex. Usag
 	cd software && $(or $(EXPORT_$(MODEL)),python3 export_model.py) models/$(MODEL).json
 	cd software && cargo run --quiet --bin graph_compiler -- models/$(MODEL).json $(MLC_FLAGS)
 	cd software && cargo run --quiet -- build/$(MODEL).asm build/$(MODEL).hex
+	cd software && for f in build/$(MODEL).seg*.asm; do [ ! -e "$$f" ] || cargo run --quiet -- $$f $${f%.asm}.hex; done
 
 sim-mlp2:       ## AI demo: 2-layer int8 MLP, compiled end to end, checked byte-for-byte vs the reference
 	$(MAKE) mlc
@@ -161,7 +163,8 @@ sim-mlc:        ## Any compiled model on the generic harness (1 warp x 9 lanes).
 	$(IVERILOG) -g2012 -s tb -o sim_mlc test/tb_mlc.sv test/sdram_model.sv src/*.sv
 	b=software/build/$(MODEL); lines() { echo $$(($$(wc -l < $$1))); }; w=; \
 	  if [ -s $$b.weights.hex ]; then w="+PRELOAD +WEIGHTS=$$b.weights.hex +WEIGHT_BYTES=$$(lines $$b.weights.hex)"; fi; \
-	  $(VVP) -n sim_mlc +PROG=$$b.hex +DATA=$$b.data.hex +EXPECT=$$b.expect.hex $$w \
+	  s=1; segs=; while [ -e $$b.seg$$s.hex ]; do segs="$$segs +PROG$$s=$$b.seg$$s.hex +PROG$${s}_WORDS=$$(lines $$b.seg$$s.hex)"; s=$$((s+1)); done; \
+	  $(VVP) -n sim_mlc +PROG=$$b.hex +DATA=$$b.data.hex +EXPECT=$$b.expect.hex $$w +SEGS=$$s $$segs \
 	  +PROG_WORDS=$$(lines $$b.hex) +DATA_BYTES=$$(lines $$b.data.hex) +N_REPLY=$$(lines $$b.expect.hex) | grep RESULT
 
 DIGITS ?= 0 1 2 3
@@ -174,20 +177,24 @@ sim-users:      ## Four digits at once through the trained MLP: on the tensor co
 fuzz-tc:        ## The same fuzz, compiled with --tc (every Linear on the tensor core), 1 to 4 users
 	cd software && python3 fuzz_mlc.py --n $(FUZZ_N) --seed $(or $(FUZZ_SEED),1) --tc
 
+fuzz-deep:      ## The same fuzz with 4 to 8 layers: kernels too big for the instruction memory, split into segments that run in turn
+	cd software && python3 fuzz_mlc.py --n $(FUZZ_N) --seed $(or $(FUZZ_SEED),1) --deep $(FUZZ_FLAGS)
+
 fuzz-stream:    ## The same fuzz, compiled with --stream (Linear weights streamed from global memory), 1 to 4 users
 	cd software && python3 fuzz_mlc.py --n $(FUZZ_N) --seed $(or $(FUZZ_SEED),1) --stream
 
 run-mlp2:       ## Run the compiled 2-layer MLP on the FPGA and read back scores + prediction
 	$(MAKE) mlc
 	cd software && b=build/$(MODEL); w=; if [ -s $$b.weights.hex ]; then w="--load 0x10000 $$b.weights.hex"; fi; \
-	  python3 send_kernel.py $$b.hex $$w --data-hex $$b.data.hex --pad 1 --read 24
+	  s=1; while [ -e $$b.seg$$s.hex ]; do w="$$w --seg $$b.seg$$s.hex"; s=$$((s+1)); done; \
+	  python3 send_kernel.py $$b.hex $$w --data-hex $$b.data.hex --pad 1 --read $$(wc -l < $$b.expect.hex)
 
-run-users:      ## Four digits at once on the FPGA, streaming board (oss_build/build_board.sh stream): both cores answer, 4 x [len][scores][digit] each
+run-users:      ## Four digits at once on the FPGA, streaming board (oss_build/build_board.sh stream): 4 x [len][scores][digit] (core 1 stays idle: the cores share one engine)
 	cd software && python3 with_digits.py models/mnist_mlp.json build/digits.json $(DIGITS)
 	cd software && cargo run --quiet --bin graph_compiler -- build/digits.json --stream
 	cd software && cargo run --quiet -- build/digits.asm build/digits.hex
 	cd software && python3 send_kernel.py build/digits.hex --load 0x10000 build/digits.weights.hex \
-	    --data-hex build/digits.data.hex --pad 1 --read 96
+	    --data-hex build/digits.data.hex --pad 1 --read $$(wc -l < build/digits.expect.hex)
 
 sim-nn:         ## AI demo: a neuron written in J++ (nn.jpp) runs on the MAC, computes 64
 	cd software && cargo run --quiet --bin jpp -- nn.jpp nn.asm

@@ -566,6 +566,9 @@ Per neuron group: `TMA` the weight tile, `TMA` 4 activations, `TMAWAIT`,
 with `--tc` against the same three-way check as `make fuzz`, with 1 to 4
 users. Of seeds 1-300, 224 match bit for bit and the compiler rejects 76: the
 tensor-core code is larger, and they no longer fit 256 instruction words.
+(Since Dec 2026 such kernels are split into segments that run one after
+another, keeping the activations in memory; see `TO-DO.MD` and
+`make fuzz-deep`.)
 
 The fuzzer found one real problem on the way: the last input block of a
 Linear reads 4 activations even when fewer are real. Those bytes meet zero
@@ -637,6 +640,27 @@ four more users on its own tensor core at the same time, but both cores share
 the streaming engine, so with the whole chip busy `--stream` is about 7 times
 faster per user than `--tc`, not 14.
 
+**Both cores (Dec 2026).** A launch runs one block per core, and the DMA gives
+both data memories the same image, so until now core 1 computed core 0's
+answer a second time. The compiler now splits the users where a second core
+pays: core 1 copies its users' inputs (a second region of the image, past the
+UART address) over core 0's, runs the same program on them, and its frames
+follow core 0's on the wire. Where it does not pay (one user; `--stream`,
+whose engine the cores share; a tensor-core model of Linears alone with up to
+4 users, which one pass already serves), core 1 stops at once.
+
+| Same MLP, real test digits, cycles to the first answer | before | now |
+|---|---|---|
+| `--tc`, 4 users (core 1 idle) | 25,648 | 25,655 |
+| `--tc`, 8 users, 4 per core | (at most 4) | 25,687 |
+| FMAC loops, 2 users, 1 per core | (one user only) | 792,218 |
+| random Conv2d models, 2 users (`fuzz_mlc --tc --users 8` graphs) | 33k-118k | 2.3-2.5x less |
+| ... 3 users (2 + 1) | 47k-215k | 1.5x less |
+
+Eight users then cost what four did, and two FMAC users what one did. With
+one user per core a conv model also skips the per-user loop, hence more than
+2x. A core that stops costs 7 cycles.
+
 A bigger layer comes closer to the limit: 512 inputs x 256 outputs, int4, 4
 users runs 31.1 multiplies per cycle out of 32, with the bus 98% busy and one
 bit read from the SDRAM per multiply.
@@ -644,7 +668,8 @@ bit read from the SDRAM per multiply.
 What it does not do:
 
 - **Only Linear layers stream.** Conv and pool layers run on the lanes, one
-  user after another, so the CNN gains nothing from more users.
+  user after another, so the CNN gains nothing from more users (beyond the
+  second core taking half of them, with `--tc` or FMAC).
 - **`SMV` does not look in the L1**, and neither does `TMAG`. Weights a kernel
   has just written with `STG` must have drained; an `LDG` after the last `STG`
   makes sure of it.
@@ -666,7 +691,8 @@ What it does not do:
   fits the board. All three answer 7, 2, 1, 0, which is what the digits are.
 - `make fuzz-stream`: random models, the same three-way check as `make fuzz`,
   with 1 to 4 users and weights at the int4 limits. Of seeds 1-400, 391 match
-  bit for bit and the compiler rejects 9 (over 256 instruction words).
+  bit for bit and the compiler rejected 9 (over 256 instruction words; those
+  now run as segments).
   `fuzz_mlc.py --verilator` does a hundred in half a minute.
 
 ---
