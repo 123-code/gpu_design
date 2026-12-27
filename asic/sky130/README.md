@@ -16,7 +16,7 @@ bash asic/sky130/run.sh core 10 45 -set BLOCK_DIM 8
 
 Results land in `asic/sky130/runs/<top>/`: the netlist, a checkpoint after
 each stage (`2_floorplan.odb` .. `6_route.odb`), `final.def`, timing, power and
-design-rule reports, and `<top>.png`. If detailed routing is cut off, re-run
+design-rule reports, `<top>.png`, and `<top>.glb`, a 3D model of the layout. If detailed routing is cut off, re-run
 from the clock-tree checkpoint with `FROM_CTS=1 bash asic/sky130/run.sh ...`.
 
 Needs Linux x86-64 (the OpenROAD package is linux-64 only), so a cloud session
@@ -38,6 +38,7 @@ and `make sky130 SKY_TOP=... SKY_ARGS=...` do the same from the top.
 | routing | `route.tcl` | global route on met1..met5, antenna repair, decap / fill cells, detailed route |
 | reports | `route.tcl` | area, worst slack, power, max slew / cap / fan-out violators; parasitics from global-route estimates |
 | picture | `image.tcl` | the routed die as a PNG, from the OpenROAD GUI running headless |
+| 3D model | `def2glb.py` | the routed DEF as a binary glTF (`.glb`): cells as blocks, every metal layer at its sky130 height, power grid, pins |
 
 ## One compute core (December 2026)
 
@@ -74,6 +75,20 @@ after buffering, the critical path is a chain of OR / XOR gates behind a
 4-input mux.
 
 ![the routed core](results/core/layout.jpg)
+
+`results/core/core.glb` (31 MB) is the same core in 3D, for any glTF viewer
+(Blender, a browser glTF viewer, Windows' 3D Viewer). It is an exploded view:
+each layer sits at its height in the sky130 stack, lifted 20 times so the
+layers stand apart on a die 1.44 mm wide, and is drawn twice its real
+thickness. In it: the die and the cell rows; every logic cell, flip-flop and
+clock buffer as a block; all of met3, met4 and met5; the met1 / met2 wires of
+10 µm and more (the short ones are 90% of their count; with them the file
+would be about four times bigger); the power grid and the pins. No vias, nothing inside the cells. Colors:
+logic teal, flip-flops blue, clock buffers orange, met1 blue, met2 pink, met3
+cyan, met4 green, met5 orange, power gold. `def2glb.py --min-m12 / --z /
+--thick` change the cut and the stretch.
+
+![the core in 3D, from one corner](results/core/model.jpg)
 
 ## What this is not
 

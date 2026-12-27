@@ -8,7 +8,8 @@
 #
 # Results go to asic/sky130/runs/<top>/ (gitignored): the netlist, a
 # checkpoint after each stage (2_floorplan .. 6_route.odb), final.def,
-# timing / power / design-rule reports, <top>.png. Run setup.sh first.
+# timing / power / design-rule reports, <top>.png, and <top>.glb, a 3D model
+# of the layout (def2glb.py). Run setup.sh first.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 T=${SKY130_TOOLS:-$here/tools}
@@ -48,8 +49,9 @@ else
 fi
 grep -E "^###|^after|worst slack|^tns|Number of violations" "$LOG" | tail -8
 
-echo "=== layout image"
+echo "=== layout image and 3D model"
 ODB=$OUT/6_route.odb PNG=$OUT/$TOP.png openroad -gui -no_init "$here/image.tcl" > "$OUT/image.log" 2>&1
+python3 "$here/def2glb.py" "$OUT/final.def" "$PDK" "$OUT/$TOP.glb" | head -1
 echo "=== $TOP: $(grep -E '^Design area' "$LOG" | tail -1)"
 sed -n '/^FINAL:/,$p' "$LOG" | grep -E "worst slack|^tns" | head -3
 grep -E "^Total" "$OUT/power.rpt" | awk '{print "power (W, typical corner, default activity):", $5}'
