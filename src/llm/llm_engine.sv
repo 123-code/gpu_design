@@ -541,12 +541,12 @@ module llm_engine (
     reg [7:0]  d1_t;
     reg [5:0]  d1_j;
     reg [7:0]  d1_ks;
-    reg [2:0]  d1_h, d2_h, d3_h, d4_h, res_h;
+    reg [2:0]  d1_h, d2_h, d3_h, d3s_h, d4_h, res_h;
     always @(posedge clk) begin
         d1_v <= d0_v && !reset;
         d1_first <= d0_first; d1_last <= d0_last; d1_w <= d0_w; d1_row <= d0_row; d1_word <= d0_word;
         d1_t <= d0_t; d1_j <= d0_j; d1_ks <= d0_ks;
-        d1_h <= d0_h; d2_h <= d1_h; d3_h <= d2_h; d4_h <= d3_h;
+        d1_h <= d0_h; d2_h <= d1_h; d3_h <= d2_h; d3s_h <= d3_h; d4_h <= d3s_h;
     end
     // stage 1 -> 2: each lane's weight and inputs
     reg        d2_v, d2_first, d2_last, d2_hi, d2_lo8;
@@ -621,6 +621,8 @@ module llm_engine (
     assign p3_flat = p3_q;
 `endif
     reg signed [13:0] p3 [0:NDSP-1][0:7];
+    reg signed [13:0] p3s0 [0:7];        // user 0's products at stage 3s, for VACC
+    always @(posedge clk) for (int j = 0; j < 8; j = j + 1) p3s0[j] <= p3[0][j];
     always @(*) for (int i = 0; i < NDSP; i = i + 1) for (int j = 0; j < 8; j = j + 1) p3[i][j] = p3_flat[18 * (8 * i + j) +: 14];
     reg signed [9:0]  pe3 [0:U-1][0:3];
     reg signed [9:0]  po3 [0:U-1][0:3];
@@ -640,7 +642,31 @@ module llm_engine (
                 po3[i][b] <= gsum4({nb2[28 + b], nb2[20 + b], nb2[12 + b], nb2[4 + b]}, xs2[i][1], xs2[i][3], xs2[i][5], xs2[i][7]);
             end
     end
-    // stage 3 -> 4: even and odd lanes summed apart
+    // stage 3 -> 3s: the products summed in pairs (the multipliers' outputs are a long wire away),
+    // and VACC's add (its word was read at stage 3)
+    reg signed [14:0] pe3s [0:NDSP-1][0:1];
+    reg signed [14:0] po3s [0:NDSP-1][0:1];
+    reg signed [16:0] ev3s [0:U-1];
+    reg signed [16:0] od3s [0:U-1];
+    reg        d3s_v, d3s_first, d3s_last, d3s_hi;
+    reg [12:0] d3s_row;
+    reg [7:0]  d3s_t;
+    reg [5:0]  d3s_j;
+    reg [7:0]  d3s_ks;
+    always @(posedge clk) begin
+        d3s_v <= d3_v && !reset;
+        d3s_first <= d3_first; d3s_last <= d3_last; d3s_row <= d3_row; d3s_t <= d3_t; d3s_j <= d3_j; d3s_ks <= d3_ks;
+        d3s_hi <= d3_hi;
+        for (int i = 0; i < NDSP; i = i + 1) begin
+            pe3s[i][0] <= p3[i][0] + p3[i][2]; pe3s[i][1] <= p3[i][4] + p3[i][6];
+            po3s[i][0] <= p3[i][1] + p3[i][3]; po3s[i][1] <= p3[i][5] + p3[i][7];
+        end
+        for (int i = NDSP; i < U; i = i + 1) begin
+            ev3s[i] <= pe3[i][0] + (pe3[i][1] <<< 1) + (pe3[i][2] <<< 2) + (d3_lo8 ? (pe3[i][3] <<< 3) : -(pe3[i][3] <<< 3));
+            od3s[i] <= po3[i][0] + (po3[i][1] <<< 1) + (po3[i][2] <<< 2) + (d3_lo8 ? (po3[i][3] <<< 3) : -(po3[i][3] <<< 3));
+        end
+    end
+    // stage 3s -> 4: even and odd lanes summed apart
     reg signed [16:0] ev4 [0:U-1];
     reg signed [16:0] od4 [0:U-1];
     reg        d4_v, d4_first, d4_last, d4_hi;
@@ -648,20 +674,18 @@ module llm_engine (
     reg [7:0]  d4_t;
     reg [5:0]  d4_j;
     reg [7:0]  d4_ks;
-    reg signed [13:0] p4 [0:7];          // user 0's products, for the weighted sum
+    reg [191:0] vacc_new;                // VACC[j] + user 0's 8 products, written at stage 4
     always @(posedge clk) begin
-        d4_v <= d3_v && !reset;
-        d4_first <= d3_first; d4_last <= d3_last; d4_row <= d3_row; d4_t <= d3_t; d4_j <= d3_j; d4_ks <= d3_ks;
-        d4_hi <= d3_hi;
+        d4_v <= d3s_v && !reset;
+        d4_first <= d3s_first; d4_last <= d3s_last; d4_row <= d3s_row; d4_t <= d3s_t; d4_j <= d3s_j; d4_ks <= d3s_ks;
+        d4_hi <= d3s_hi;
         for (int i = 0; i < NDSP; i = i + 1) begin
-            ev4[i] <= p3[i][0] + p3[i][2] + p3[i][4] + p3[i][6];
-            od4[i] <= p3[i][1] + p3[i][3] + p3[i][5] + p3[i][7];
+            ev4[i] <= pe3s[i][0] + pe3s[i][1];
+            od4[i] <= po3s[i][0] + po3s[i][1];
         end
-        for (int i = NDSP; i < U; i = i + 1) begin
-            ev4[i] <= pe3[i][0] + (pe3[i][1] <<< 1) + (pe3[i][2] <<< 2) + (d3_lo8 ? (pe3[i][3] <<< 3) : -(pe3[i][3] <<< 3));
-            od4[i] <= po3[i][0] + (po3[i][1] <<< 1) + (po3[i][2] <<< 2) + (d3_lo8 ? (po3[i][3] <<< 3) : -(po3[i][3] <<< 3));
-        end
-        for (int j = 0; j < 8; j = j + 1) p4[j] <= p3[0][j];
+        for (int i = NDSP; i < U; i = i + 1) begin ev4[i] <= ev3s[i]; od4[i] <= od3s[i]; end
+        for (int j = 0; j < 8; j = j + 1)
+            vacc_new[24 * j +: 24] <= (d3s_first ? 24'sd0 : $signed(scb_q[24 * j +: 24])) + p3s0[j];
     end
     // stage 4: the word's sum, and the row's running sum
     reg signed [26:0] acc [0:U-1];
@@ -685,11 +709,8 @@ module llm_engine (
                 acc[i] <= (d4_first ? 27'sd0 : acc[i]) + (d4_hi ? ((ev4[i] + od4[i]) <<< 4) : (ev4[i] + od4[i]));
     end
     // the weighted sum of values (in SCB words 0..35): VACC[j] += user 0's 8 products
-    // (first position: =). Read at stage 3, written at stage 4.
-    reg [191:0] vacc_new;
-    always @(*) for (int j = 0; j < 8; j = j + 1)
-        vacc_new[24 * j +: 24] = (d4_first ? 24'sd0 : $signed(scb_q[24 * j +: 24])) + p4[j];
-    wire dp_busy = d0_v || d1_v || d2_v || d3_v || d4_v || res_v;
+    // (first position: =). Read at stage 3, added at 3s, written at stage 4.
+    wire dp_busy = d0_v || d1_v || d2_v || d3_v || d3s_v || d4_v || res_v;
 
     // ------------------------------------------------------------------
     // The shared 18 x 18 multipliers. Units that never run at the same time take turns:
@@ -818,7 +839,8 @@ module llm_engine (
     reg [2:0]  hj_req_head;
     // rotation results, rounded (1024 = 1)
     // (e, o) -> (e c - o s, e s + o c), 1024 = 1, rounded
-    wire signed [11:0] rot_m0 = pp_ch[0] ? rot_s : rot_c, rot_m1 = pp_ch[0] ? rot_c : rot_s;
+    reg  signed [11:0] rot_m0, rot_m1;
+    always @(posedge clk) begin rot_m0 <= pp_ch[0] ? rot_s : rot_c; rot_m1 <= pp_ch[0] ? rot_c : rot_s; end
     always @(posedge clk) pecs_q <= pecs[q3_u];                   // for Q4
     wire [47:0] pecs_rd = pecs_q;
     wire signed [24:0] rot_re = (($signed(pecs_rd[23:0]) - q3_rot[0]) >>> 9) + 25'sd1;
@@ -1013,7 +1035,7 @@ module llm_engine (
     reg signed [17:0] s1r_a, s1r_b;
     wire hj_buf = hj_head[0];
     wire [8:0] hj_c = hj_head * 48 + hj_i;
-    wire [8:0] hj_cs = hj_head * 48 + s0b_i;     // the gain's channel: read as the sum is clipped
+    wire [8:0] hj_cs = hj_head * 48 + s0c_i;     // the gain's channel: read as column 0's sign is applied
     // H12 over the 12 groups' value b (tr rotates: [15:0] is it): a tree whose nodes add or
     // subtract by the row's signs, relative to the sign of the subtree's first group. The
     // sum is then relative to column 0, whose sign is applied last (after the clip, which is
@@ -1040,7 +1062,10 @@ module llm_engine (
     llm_addsub #(20) hl4 (.a({h3[18], h3}), .b({{2{s0_q[2][17]}}, s0_q[2]}), .sub(s0_sub4), .y(h4n));
     wire signed [47:0] hj_h12c = clip_sym(s0b_n, 17);
     wire signed [17:0] hj_h12s;
-    llm_addsub #(18) hneg (.a(18'sd0), .b(hj_h12c[17:0]), .sub(s0b_neg), .y(hj_h12s));
+    reg        s0c_v, s0c_neg;
+    reg [5:0]  s0c_i;
+    reg signed [17:0] s0c_c;
+    llm_addsub #(18) hneg (.a(18'sd0), .b(s0c_c), .sub(s0c_neg), .y(hj_h12s));
     // the scale's end: m and e from x (32..63 after right shifts, or 16..31)
     wire [6:0]  sc_mr = ({1'b0, sc_x[5:0]} + 7'd1) >> 1;         // x in 32..63: rounded to 16..32
     wire signed [5:0] sc_er = sc_e + 6'sd1;
@@ -1066,11 +1091,26 @@ module llm_engine (
         khb_raddr = hj_i;
         vhb_raddr = {hj_buf, 9'd0} + hj_u * 48 + hj_i;
     end
+    // HJ_NEXT: the pipeline has drained (a cycle late, and only once HJ_NEXT has lasted a cycle)
+    reg hj_drained;
+    always @(posedge clk)
+        hj_drained <= hj_state == HJ_NEXT && !(s0_v || s0b_v || s0c_v || s1_v || s1r_v || s1s_v || s2_v || s3_v || s3_q || s3_kv);
+    // the scale byte's place and value, and the packed keys' or values' row, from the job's registers
+    reg [9:0]  kvw_sc_addr, kvw_nb_base;
+    reg [3:0]  kvw_sc_be;
+    reg [31:0] kvw_sc_data;
+    wire [3:0] hj_slot = (hj_kind == 2'd1 ? 4'd6 : 4'd0) + hj_head;
+    always @(posedge clk) begin
+        kvw_sc_addr <= hj_u * 128 + 10'd72 + hj_slot / 4;
+        kvw_sc_be   <= 4'd1 << (hj_slot % 4);
+        kvw_sc_data <= {4{hj_m[3:0], hj_e[3:0] + 4'd4}};
+        kvw_nb_base <= hj_u * 128 + (hj_kind == 2'd1 ? 10'd36 : 10'd0) + hj_head * 6;
+    end
     always @(posedge clk) begin
         kvw_we <= 1'b0; qb_we <= 1'b0; khb_we <= 1'b0;
         s1_v <= 1'b0; s0_v <= 1'b0;
         if (reset) begin
-            hj_state <= HJ_IDLE; s1r_v <= 1'b0; s1s_v <= 1'b0; s2_v <= 1'b0; s3_v <= 1'b0; s0b_v <= 1'b0; s3_q <= 1'b0; hj_quant_done <= 1'b0; sc_busy <= 1'b0;
+            hj_state <= HJ_IDLE; s0c_v <= 1'b0; s1r_v <= 1'b0; s1s_v <= 1'b0; s2_v <= 1'b0; s3_v <= 1'b0; s0b_v <= 1'b0; s3_q <= 1'b0; hj_quant_done <= 1'b0; sc_busy <= 1'b0;
             sc_ld <= 1'b0; s3_kv <= 1'b0;
         end else begin
             if (hj_req && hj_state != HJ_IDLE) $display("llm_engine: a head job came while one was running");
@@ -1119,7 +1159,7 @@ module llm_engine (
                     s1_v <= 1'b1; s1_i <= hj_i; s1_sum_mode <= 1'b0;
                     if (hj_i == 47) hj_state <= HJ_NEXT; else hj_i <= hj_i + 6'd1;
                 end
-                HJ_NEXT: if (!s0_v && !s0b_v && !s1_v && !s1r_v && !s1s_v && !s2_v && !s3_v && !s3_q && !s3_kv) begin
+                HJ_NEXT: if (hj_drained) begin
                     // this user is done (keys: SUM then QUANT)
                     if (hj_kind == 2'd0 && !hj_quant_done) begin
                         hj_quant_done <= 1'b1; hj_state <= HJ_SCALE;
@@ -1127,10 +1167,7 @@ module llm_engine (
                         hj_quant_done <= 1'b0;
                         if (hj_kind != 2'd2) begin
                             // the scale byte: slot (v ? 6 : 0) + head, at word 72 + slot/4, byte slot%4
-                            kvw_we <= 1'b1;
-                            kvw_waddr <= hj_u * 128 + 10'd72 + ((hj_kind == 2'd1 ? 4'd6 : 4'd0) + hj_head) / 4;
-                            kvw_be <= 4'd1 << (((hj_kind == 2'd1 ? 4'd6 : 4'd0) + hj_head) % 4);
-                            kvw_wdata <= {4{hj_m[3:0], hj_e[3:0] + 4'd4}};
+                            kvw_we <= 1'b1; kvw_waddr <= kvw_sc_addr; kvw_be <= kvw_sc_be; kvw_wdata <= kvw_sc_data;
                         end
                         if (hj_u == U - 1) hj_state <= HJ_IDLE;
                         else begin
@@ -1143,7 +1180,9 @@ module llm_engine (
             endcase
             // s0 -> s0b -> s1: the rest of the H12 tree, the clip and column 0's sign
             s0b_v <= s0_v; s0b_i <= s0_i; s0b_n <= h4n; s0b_neg <= s0_neg;
-            if (s0b_v) begin s1_v <= 1'b1; s1_i <= s0b_i; s1_sum_mode <= 1'b1; s1_sum <= hj_h12s; end
+            // s0b -> s0c: the clip; s0c -> s1: column 0's sign
+            s0c_v <= s0b_v; s0c_i <= s0b_i; s0c_c <= hj_h12c[17:0]; s0c_neg <= s0b_neg;
+            if (s0c_v) begin s1_v <= 1'b1; s1_i <= s0c_i; s1_sum_mode <= 1'b1; s1_sum <= hj_h12s; end
             // s1 -> s1r: the product's operands (gain, or the scale's reciprocal)
             s1r_v <= s1_v; s1r_i <= s1_i; s1r_mode <= s1_sum_mode;
             if (s1_sum_mode) begin
@@ -1181,7 +1220,7 @@ module llm_engine (
                 for (int k = 0; k < 8; k = k + 1) if (s3_qi[2:0] == k) hj_pack[4 * k +: 4] <= hj_n;
                 if (s3_qi[2:0] == 3'd7) begin
                     kvw_we <= 1'b1; kvw_be <= 4'b1111;
-                    kvw_waddr <= hj_u * 128 + (hj_kind == 2'd1 ? 36 : 0) + hj_head * 6 + s3_qi[5:3];
+                    kvw_waddr <= kvw_nb_base + s3_qi[5:3];
                     kvw_wdata <= {hj_n, hj_pack[27:0]};
                 end
             end
@@ -1237,6 +1276,7 @@ module llm_engine (
     reg signed [17:0] n1b_x0, n1b_x1;
     reg [15:0] n1b_g0, n1b_g1;
     reg        nu_hi;
+    reg [43:0] nu_ss;
     always @(posedge clk) begin
         n1_v <= 1'b0;
         if (reset) begin
@@ -1244,7 +1284,8 @@ module llm_engine (
         end else begin
             case (nu_state)
                 3'd0: if (nu_go) begin nu_u <= 0; nu_w <= 0; nu_q <= 0; nu_state <= 3'd1; end
-                3'd1: begin nu_x <= (ss_rd == 0) ? 44'd1 : ss_rd; nu_hi <= |ss_rd[43:8]; nu_e <= 0; nu_state <= 3'd4; end
+                3'd1: begin nu_ss <= ss_rd; nu_state <= 3'd5; end
+                3'd5: begin nu_x <= (nu_ss == 0) ? 44'd1 : nu_ss; nu_hi <= |nu_ss[43:8]; nu_e <= 0; nu_state <= 3'd4; end
                 3'd4: begin
                     // e: the even shift that leaves 7 or 8 bits of the sum of squares
                     if (nu_hi) begin nu_x <= nu_x >> 2; nu_hi <= |nu_x[43:10]; nu_e <= nu_e + 6'd1; end   // nu_hi = |nu_x[43:8]
@@ -1297,7 +1338,11 @@ module llm_engine (
     reg  [5:0]  n6_w;
     reg  [15:0] n6_out;
     reg signed [26:0] nu_p9 [0:1], nu_t [0:1], nu_rr [0:1];
-    reg signed [26:0] n5_t [0:1];
+    reg signed [26:0] n5_t [0:1], n4s_t [0:1];
+    reg        n4s_v;
+    reg [1:0]  n4s_q;
+    reg [2:0]  n4s_u;
+    reg [5:0]  n4s_w;
     reg        n5_v;
     reg [1:0]  n5_q;
     reg [2:0]  n5_u;
@@ -1311,11 +1356,13 @@ module llm_engine (
         nu_out[8 * j +: 8] = nu_c[j][7:0];
     end
     always @(posedge clk) begin
-        n5_v <= n4_v && !reset; n5_q <= n4_q; n5_u <= n4_u; n5_w <= n4_w;
-        for (int j = 0; j < 2; j = j + 1) n5_t[j] <= (nu_t[j] + 27'sd1) >>> 1;
+        n4s_v <= n4_v && !reset; n4s_q <= n4_q; n4s_u <= n4_u; n4s_w <= n4_w;
+        for (int j = 0; j < 2; j = j + 1) n4s_t[j] <= nu_t[j];
+        n5_v <= n4s_v && !reset; n5_q <= n4s_q; n5_u <= n4s_u; n5_w <= n4s_w;
+        for (int j = 0; j < 2; j = j + 1) n5_t[j] <= (n4s_t[j] + 27'sd1) >>> 1;
         n6_v <= n5_v && !reset; n6_q <= n5_q; n6_u <= n5_u; n6_w <= n5_w; n6_out <= nu_out;
     end
-    wire nu_busy = (nu_state != 3'd0) || n1_v || n1b_v || n1c_v || n2_v || n3_v || n3b_v || n4_v || n5_v || n6_v;
+    wire nu_busy = (nu_state != 3'd0) || n1_v || n1b_v || n1c_v || n2_v || n3_v || n3b_v || n4_v || n4s_v || n5_v || n6_v;
     wire nu_write = n6_v;
 
     // ------------------------------------------------------------------
