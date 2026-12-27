@@ -349,6 +349,7 @@ module llm_engine (
     // the matrix walk
     reg [12:0] mat_rows;                 // rows in the matrix
     reg [6:0]  mat_rw;                   // words per row
+    reg [6:0]  mat_rwm1;                 // and one fewer
     reg        mw_in_m;                  // in a chunk's multipliers
     reg [8:0]  mw_m;                     // ... word
     reg [8:0]  mw_mlen;
@@ -413,6 +414,12 @@ module llm_engine (
     reg [6:0]  d0_w;
     reg [12:0] d0_row;
     reg [31:0] d0_word;
+    // loaded every cycle: d0_v, and ms_we, say when they hold a word
+    always @(posedge clk) begin
+        d0_word <= rd_data; d0_w <= mw_w; d0_row <= mw_row;
+        d0_last <= (sr_oh[SR_K] || sr_oh[SR_V]) ? (sr_c == 5) : (mw_w == mat_rwm1);
+        ms_waddr <= {mw_row[10], mw_m[7:0]}; ms_wdata <= rd_data;
+    end
     reg [7:0]  d0_t;
     reg [5:0]  d0_j;
     reg [2:0]  d0_h;                     // keys, values: the head of the word
@@ -470,19 +477,17 @@ module llm_engine (
                     if (cw_t[0]) vs_buf1 <= {rd_data, sr_vs_lo}; else vs_buf0 <= {rd_data, sr_vs_lo};
                 end
                 if (cw_j >= 3) begin
-                    d0_v <= 1'b1; d0_word <= rd_data; d0_t <= cw_t; d0_j <= cw_j - 6'd3; d0_h <= sr_h;
+                    d0_v <= 1'b1; d0_t <= cw_t; d0_j <= cw_j - 6'd3; d0_h <= sr_h;
                     for (int k = 0; k < 6; k = k + 1) if (sr_h == k) d0_ks <= sr_ks[8 * k +: 8];
                     d0_first <= (sr_c == 0);
-                    d0_last  <= (sr_c == 5);
                     sr_c <= (sr_c == 5) ? 3'd0 : sr_c + 3'd1;
                     if (sr_c == 5) sr_h <= (sr_h == 5) ? 3'd0 : sr_h + 3'd1;
                 end
                 if (cw_j == 38) begin cw_j <= 0; cw_t <= cw_t + 8'd1; end else cw_j <= cw_j + 6'd1;
             end
             if (sr_oh[SR_V]) begin
-                d0_v <= 1'b1; d0_word <= rd_data; d0_t <= cw_t; d0_j <= cw_j; d0_h <= sr_h;
+                d0_v <= 1'b1; d0_t <= cw_t; d0_j <= cw_j; d0_h <= sr_h;
                 d0_first <= (cw_t == 0);
-                d0_last  <= (sr_c == 5);
                 sr_c <= (sr_c == 5) ? 3'd0 : sr_c + 3'd1;
                 if (sr_c == 5) sr_h <= (sr_h == 5) ? 3'd0 : sr_h + 3'd1;
                 if (cw_j == 35) begin cw_j <= 0; cw_t <= cw_t + 8'd1; end else cw_j <= cw_j + 6'd1;
@@ -490,14 +495,11 @@ module llm_engine (
             if (sr_oh[SR_MAT]) begin
                 if (mw_in_m) begin
                     ms_we <= 1'b1;
-                    ms_waddr <= {mw_row[10], mw_m[7:0]};
-                    ms_wdata <= rd_data;
                     mw_m <= mw_m + 9'd1;
                     if (mw_m == mw_mlen - 1) mw_in_m <= 1'b0;
                 end else begin
-                    d0_v <= 1'b1; d0_word <= rd_data; d0_w <= mw_w; d0_row <= mw_row;
-                    d0_first <= (mw_w == 0); d0_last <= (mw_w == mat_rw - 1);
-                    if (mw_w == mat_rw - 1) begin
+                    d0_v <= 1'b1; d0_first <= (mw_w == 0);
+                    if (mw_w == mat_rwm1) begin
                         mw_w <= 0;
                         mw_row <= mw_row + 13'd1; mw_rem <= mw_rem - 13'd1;
                         if (mw_crow == 1) begin
@@ -699,12 +701,31 @@ module llm_engine (
     //   S3: the norm's lane 1 t r
     // Each user takes the product into its own register in the cycle its operands are here.
     // ------------------------------------------------------------------
-    reg  signed [17:0] m0_a, m0_b, m1_a, m1_b, m2_a, m2_b;
+    reg  signed [17:0] m0_a, m0_b, m1_a, m1_b, m2_a, m2_b, m3_a, m3_b;
     // S0 and S1 take their operands into registers: each user's product comes the cycle after its operands
     reg  signed [17:0] m0_ar, m0_br, m1_ar, m1_br;
     always @(posedge clk) begin m0_ar <= m0_a; m0_br <= m0_b; m1_ar <= m1_a; m1_br <= m1_b; end
-    wire signed [35:0] mp0 = m0_ar * m0_br, mp1 = m1_ar * m1_br, mp2 = m2_a * m2_b;
-    wire eu_on = eu_busy || e1b_v || e2_v || e2b_v || e4_v;
+    wire signed [35:0] mp0 = m0_ar * m0_br, mp1 = m1_ar * m1_br;
+    // S2 and S3 take their operands into the multipliers' own registers (AREG, BREG): the wire
+    // to a multiplier and the multiply get a cycle each; each user's product comes the cycle
+    // after its operands, as for S0 and S1
+    wire signed [35:0] mp2, mp3;
+`ifdef SYNTH
+    MULT18X18 #(.AREG(1'b1), .BREG(1'b1), .OUT_REG(1'b0), .PIPE_REG(1'b0), .ASIGN_REG(1'b0), .BSIGN_REG(1'b0),
+                .SOA_REG(1'b0), .MULT_RESET_MODE("SYNC")) u_s2 (
+        .A(m2_a), .B(m2_b), .SIA(18'd0), .SIB(18'd0), .ASIGN(1'b1), .BSIGN(1'b1), .ASEL(1'b0), .BSEL(1'b0),
+        .CE(1'b1), .CLK(clk), .RESET(1'b0), .DOUT(mp2), .SOA(), .SOB());
+    MULT18X18 #(.AREG(1'b1), .BREG(1'b1), .OUT_REG(1'b0), .PIPE_REG(1'b0), .ASIGN_REG(1'b0), .BSIGN_REG(1'b0),
+                .SOA_REG(1'b0), .MULT_RESET_MODE("SYNC")) u_s3 (
+        .A(m3_a), .B(m3_b), .SIA(18'd0), .SIB(18'd0), .ASIGN(1'b1), .BSIGN(1'b1), .ASEL(1'b0), .BSEL(1'b0),
+        .CE(1'b1), .CLK(clk), .RESET(1'b0), .DOUT(mp3), .SOA(), .SOB());
+`else
+    reg  signed [17:0] m2_ar, m2_br, m3_ar, m3_br;
+    always @(posedge clk) begin m2_ar <= m2_a; m2_br <= m2_b; m3_ar <= m3_a; m3_br <= m3_b; end
+    assign mp2 = m2_ar * m2_br;
+    assign mp3 = m3_ar * m3_br;
+`endif
+    wire eu_on = eu_busy || e1b_v || e2_v || e2b_v || e3b_v || e4_v;
     // whose turn it is: registered, a cycle late. Every unit's first product comes two or
     // more cycles after it starts and its last before it ends, and the next unit's long after.
     reg mph_eu, mph_nu, mph_sm, mph_ao;
@@ -727,6 +748,8 @@ module llm_engine (
         // S2
         if (mph_nu) begin m2_a = n3_t[0]; m2_b = $signed({1'b0, n3_r}); end
         else begin m2_a = s1r_a; m2_b = s1r_b; end
+        // S3
+        m3_a = n3_t[1]; m3_b = $signed({1'b0, n3_r});
     end
 
     // ------------------------------------------------------------------
@@ -746,6 +769,7 @@ module llm_engine (
     reg [2:0]  q1_u, q1b_u, q2_u, q3_u, q4_u;
     reg signed [21:0] q1_lo, q1_hi;      // acc[11:0] (unsigned) * M, acc[23:12] * M
     reg [7:0]  q1_sh, q1b_sh;
+    reg [3:0]  q1b_shm1;
     reg signed [32:0] q1b_prod;
     reg signed [32:0] q2_y;
     reg signed [17:0] q2_xold;           // P_RES: the residual's value in this row's lane
@@ -773,7 +797,6 @@ module llm_engine (
     reg signed [15:0] q2_y16;                                    // -32768..32767
     reg signed [17:0] q2_y18;                                    // +-XLIM
     reg signed [9:0]  q2_y10;                                    // -512..511
-    reg [15:0] q2_abs;
     reg signed [17:0] q2c_xold;
     reg signed [15:0] q2c_silu;
     wire signed [15:0] q2_y16c = q2_c16[15:0];
@@ -858,17 +881,16 @@ module llm_engine (
                : (pp_mode == P_W13) ? (pp_row[0] ? shw : shg)
                : (pp_mode == P_CLS) ? pp_sh : (layer_w2 ? shw2 : shwo);
         // Q1 -> Q1b: their sum
-        q1b_u <= q1_u; q1b_sh <= q1_sh;
+        q1b_u <= q1_u; q1b_sh <= q1_sh; q1b_shm1 <= q1_sh[3:0] - 4'd1;
         q1b_prod <= (q1_hi <<< 12) + q1_lo;
         // Q1b -> Q2: shift (1..16: llm_int); the residual's lane; the gate's SiLU
         q2_u <= q1b_u;
-        q2_y <= ((q1b_prod >>> (q1b_sh[3:0] - 4'd1)) + 33'sd1) >>> 1;
-        for (int k = 0; k < 8; k = k + 1) if (pp_row[2:0] == k) q2_xold <= res_q[18 * k +: 18];
+        q2_y <= ((q1b_prod >>> q1b_shm1) + 33'sd1) >>> 1;
+        q2_xold <= res_q[18 * pp_row[2:0] +: 18];
         q2_silu <= silu_rom[g13[q1b_u] + 10'sd512];
         // Q2 -> Q2c: the clips
         q2c_u <= q2_u; q2c_y <= q2_y; q2c_xold <= q2_xold; q2c_silu <= q2_silu;
         q2_y13 <= q2_c13[12:0]; q2_y16 <= q2_y16c; q2_y18 <= q2_c18[17:0]; q2_y10 <= q2_c10[9:0];
-        q2_abs <= (q2_y16c < 0) ? -q2_y16c : q2_y16c;
         // Q2c -> Q3: the operation of the phase
         q3_u <= q2c_u;
         q3_first <= (pp_row == 0);
@@ -888,7 +910,7 @@ module llm_engine (
         end
         // Q3 -> Q4: write back
         q4_u <= q3_u;
-        q3_abs <= q2_abs; q3_vrow <= q2c_v && pp_mode == P_QKV && pp_blk == 2'd1;
+        q3_abs <= (q2_y16 < 0) ? -q2_y16 : q2_y16; q3_vrow <= q2c_v && pp_mode == P_QKV && pp_blk == 2'd1;
         if (q3_vrow && (pp_ch == 0 || q3_abs > amax_v[{pp_buf, q3_u}])) amax_v[{pp_buf, q3_u}] <= q3_abs;
         if (q3_v) begin
             // the shared multipliers' products of Q2c's operands
@@ -986,7 +1008,8 @@ module llm_engine (
     reg signed [19:0] s0b_n;
     reg signed [35:0] s2_prod;
     reg        s1r_v, s1r_mode;
-    reg [5:0]  s1r_i;
+    reg [5:0]  s1r_i, s1s_i;
+    reg        s1s_v, s1s_mode;
     reg signed [17:0] s1r_a, s1r_b;
     wire hj_buf = hj_head[0];
     wire [8:0] hj_c = hj_head * 48 + hj_i;
@@ -995,7 +1018,11 @@ module llm_engine (
     // subtract by the row's signs, relative to the sign of the subtree's first group. The
     // sum is then relative to column 0, whose sign is applied last (after the clip, which is
     // symmetric).
-    wire [11:0] hj_sg = h12_row(hj_i[5:2]);
+    // the item's H12 row signs: a register loaded a cycle ahead from HJ_SUM's plain count (as a
+    // function of hj_i, yosys put the table behind hj_i's own next-state logic: 12 ns)
+    reg  [11:0] hj_sg;
+    always @(posedge clk)
+        hj_sg <= (hj_state == HJ_SUM && hj_i != 47) ? h12_row(hj_i[5:2] + {3'd0, hj_i[1:0] == 2'd3}) : h12_row(4'd0);
     wire signed [16:0] h1 [0:5];
     wire signed [17:0] h2 [0:2];
     wire signed [18:0] h3;
@@ -1043,7 +1070,7 @@ module llm_engine (
         kvw_we <= 1'b0; qb_we <= 1'b0; khb_we <= 1'b0;
         s1_v <= 1'b0; s0_v <= 1'b0;
         if (reset) begin
-            hj_state <= HJ_IDLE; s1r_v <= 1'b0; s2_v <= 1'b0; s3_v <= 1'b0; s0b_v <= 1'b0; s3_q <= 1'b0; hj_quant_done <= 1'b0; sc_busy <= 1'b0;
+            hj_state <= HJ_IDLE; s1r_v <= 1'b0; s1s_v <= 1'b0; s2_v <= 1'b0; s3_v <= 1'b0; s0b_v <= 1'b0; s3_q <= 1'b0; hj_quant_done <= 1'b0; sc_busy <= 1'b0;
             sc_ld <= 1'b0; s3_kv <= 1'b0;
         end else begin
             if (hj_req && hj_state != HJ_IDLE) $display("llm_engine: a head job came while one was running");
@@ -1092,7 +1119,7 @@ module llm_engine (
                     s1_v <= 1'b1; s1_i <= hj_i; s1_sum_mode <= 1'b0;
                     if (hj_i == 47) hj_state <= HJ_NEXT; else hj_i <= hj_i + 6'd1;
                 end
-                HJ_NEXT: if (!s0_v && !s0b_v && !s1_v && !s1r_v && !s2_v && !s3_v && !s3_q) begin
+                HJ_NEXT: if (!s0_v && !s0b_v && !s1_v && !s1r_v && !s1s_v && !s2_v && !s3_v && !s3_q && !s3_kv) begin
                     // this user is done (keys: SUM then QUANT)
                     if (hj_kind == 2'd0 && !hj_quant_done) begin
                         hj_quant_done <= 1'b1; hj_state <= HJ_SCALE;
@@ -1127,9 +1154,11 @@ module llm_engine (
                 s1r_a <= $signed(hj_kind == 2'd0 ? khb_q : vhb_q);
                 s1r_b <= $signed({5'b0, recip_tab(hj_m[3:0])});
             end
-            // s1r -> s2: the product (S2)
-            s2_v <= s1r_v; s2_i <= s1r_i;
-            s2_sum_mode <= s1r_mode;
+            // s1r -> s1s: the product (S2), whose operands went in at s1r
+            s1s_v <= s1r_v; s1s_i <= s1r_i; s1s_mode <= s1r_mode;
+            // s1s -> s2
+            s2_v <= s1s_v; s2_i <= s1s_i;
+            s2_sum_mode <= s1s_mode;
             s2_prod <= mp2;
             // s2 -> s3: shift and store
             s3_v <= s2_v;
@@ -1176,7 +1205,10 @@ module llm_engine (
     reg [16:0] rsqrt_q;
     reg [7:0]  nu_m;
     reg        n1_v, n2_v, n3_v, n4_v;
-    reg [1:0]  n1_q, n2_q, n3_q, n4_q;
+    reg [1:0]  n1_q, n2_q, n3_q, n4_q, n3b_q;
+    reg        n3b_v;
+    reg [2:0]  n3b_u;
+    reg [5:0]  n3b_w, n3b_e;
     reg [2:0]  n1_u, n2_u, n3_u, n4_u;
     reg [5:0]  n1_w, n2_w, n3_w, n4_w;
     reg [5:0]  n2_e, n3_e, n4_e;
@@ -1204,17 +1236,18 @@ module llm_engine (
     reg [16:0] n1b_r;
     reg signed [17:0] n1b_x0, n1b_x1;
     reg [15:0] n1b_g0, n1b_g1;
+    reg        nu_hi;
     always @(posedge clk) begin
         n1_v <= 1'b0;
         if (reset) begin
-            nu_state <= 3'd0; n1b_v <= 1'b0; n1c_v <= 1'b0; n2_v <= 1'b0; n3_v <= 1'b0; n4_v <= 1'b0;
+            nu_state <= 3'd0; n1b_v <= 1'b0; n1c_v <= 1'b0; n2_v <= 1'b0; n3_v <= 1'b0; n3b_v <= 1'b0; n4_v <= 1'b0;
         end else begin
             case (nu_state)
                 3'd0: if (nu_go) begin nu_u <= 0; nu_w <= 0; nu_q <= 0; nu_state <= 3'd1; end
-                3'd1: begin nu_x <= (ss_rd == 0) ? 44'd1 : ss_rd; nu_e <= 0; nu_state <= 3'd4; end
+                3'd1: begin nu_x <= (ss_rd == 0) ? 44'd1 : ss_rd; nu_hi <= |ss_rd[43:8]; nu_e <= 0; nu_state <= 3'd4; end
                 3'd4: begin
                     // e: the even shift that leaves 7 or 8 bits of the sum of squares
-                    if (nu_x[43:8] != 0) begin nu_x <= nu_x >> 2; nu_e <= nu_e + 6'd1; end
+                    if (nu_hi) begin nu_x <= nu_x >> 2; nu_hi <= |nu_x[43:10]; nu_e <= nu_e + 6'd1; end   // nu_hi = |nu_x[43:8]
                     else begin nu_m <= nu_x[7:0]; nu_state <= 3'd2; end
                 end
                 3'd2: nu_state <= 3'd3;          // the table is read
@@ -1245,11 +1278,13 @@ module llm_engine (
             n3_v <= n2_v; n3_u <= n2_u; n3_w <= n2_w; n3_q <= n2_q; n3_e <= n2_e;
             for (int j = 0; j < 2; j = j + 1) n3_t[j] <= ((n2_p[j] >>> 15) + 35'sd1) >>> 1;
             n3_r <= n2_r;
-            // n3 -> n4: * r
-            n4_v <= n3_v; n4_u <= n3_u; n4_w <= n3_w; n4_q <= n3_q; n4_e <= n3_e;
-            n4_sv <= nu_s2[4:0] - 5'd10 + n3_e[4:0];
+            // n3 -> n3b: * r (S2, S3), whose operands went in at n3
+            n3b_v <= n3_v; n3b_u <= n3_u; n3b_w <= n3_w; n3b_q <= n3_q; n3b_e <= n3_e;
+            // n3b -> n4
+            n4_v <= n3b_v; n4_u <= n3b_u; n4_w <= n3b_w; n4_q <= n3b_q; n4_e <= n3b_e;
+            n4_sv <= nu_s2[4:0] - 5'd10 + n3b_e[4:0];
             n4_p[0] <= mp2;
-            n4_p[1] <= n3_t[1] * $signed({1'b0, n3_r});                // S3
+            n4_p[1] <= mp3;
         end
     end
     // n4 -> n5: >> (s2 + e) - 1, s2 in 10..13 (llm_int), e in 0..18; n5 -> XB: rounded, clipped to
@@ -1280,7 +1315,7 @@ module llm_engine (
         for (int j = 0; j < 2; j = j + 1) n5_t[j] <= (nu_t[j] + 27'sd1) >>> 1;
         n6_v <= n5_v && !reset; n6_q <= n5_q; n6_u <= n5_u; n6_w <= n5_w; n6_out <= nu_out;
     end
-    wire nu_busy = (nu_state != 3'd0) || n1_v || n1b_v || n1c_v || n2_v || n3_v || n4_v || n5_v || n6_v;
+    wire nu_busy = (nu_state != 3'd0) || n1_v || n1b_v || n1c_v || n2_v || n3_v || n3b_v || n4_v || n5_v || n6_v;
     wire nu_write = n6_v;
 
     // ------------------------------------------------------------------
@@ -1289,6 +1324,7 @@ module llm_engine (
     // ------------------------------------------------------------------
     reg        eu_go, eu_busy, eu_int8;
     reg [7:0]  eu_she;
+    reg [2:0]  eu_sh3;                   // she - 15 (mod 8): the shift past the first 14
     reg [2:0]  eu_u;
     reg [8:0]  eu_i;
     reg        e1_v, e1b_v, e2_v, e2b_v, e3_v, e4_v;
@@ -1311,13 +1347,16 @@ module llm_engine (
         e1_nib  = ebuf_q[4 * e1_i[2:0] +: 4];
     end
     wire signed [8:0] eu_q = eu_int8 ? {e1_byte[7], e1_byte} : {{5{e1_nib[3]}}, e1_nib};
-    wire signed [18:0] eu_t = (e3_p >>> 14) >>> (eu_she[2:0] - 3'd7);           // she - 15 = she[2:0] - 7 (mod 8)
+    wire signed [18:0] eu_t = (e3_p >>> 14) >>> eu_sh3;                         // she - 15 = she[2:0] - 7 (mod 8)
     wire signed [18:0] eu_r = (eu_t + 19'sd1) >>> 1;
-    wire signed [47:0] eu_rc = clip_sym(eu_r, 17);
+    reg        e3b_v;
+    reg [8:0]  e3b_i;
+    reg signed [18:0] e3b_r;
+    wire signed [47:0] eu_rc = clip_sym(e3b_r, 17);
     always @(posedge clk) begin
         e1_v <= 1'b0;
         if (reset) begin
-            eu_busy <= 1'b0; e1b_v <= 1'b0; e2_v <= 1'b0; e2b_v <= 1'b0; e3_v <= 1'b0; e4_v <= 1'b0;
+            eu_busy <= 1'b0; e1b_v <= 1'b0; e2_v <= 1'b0; e2b_v <= 1'b0; e3_v <= 1'b0; e3b_v <= 1'b0; e4_v <= 1'b0;
         end else begin
             if (eu_go) begin eu_busy <= 1'b1; eu_i <= 0; end
             else if (eu_busy && eu_i != 288) begin
@@ -1335,7 +1374,9 @@ module llm_engine (
             e3_v <= e2b_v; e3_i <= e2b_i;
             e3_p <= mp1;
             // e3 -> e4: >> she, clipped
-            e4_v <= e3_v; e4_i <= e3_i;
+            e3b_v <= e3_v; e3b_i <= e3_i; e3b_r <= eu_r;
+            // e3b -> e4: clipped
+            e4_v <= e3b_v; e4_i <= e3b_i;
             e4_x <= eu_rc[17:0];
             if (e4_v && e4_i == 287) eu_busy <= 1'b0;
         end
@@ -1390,25 +1431,29 @@ module llm_engine (
         a1s_rt <= a1_rawm >>> a1_shr;
         a1s_lt <= $signed({{4{a1_rawm[23]}}, a1_rawm}) <<< a1_shl;
         a2_h <= a1s_h; a2_t <= a1s_t; a2_sc <= au_sc; a2_max <= a1s_max;
+        // a2 -> a3: the head's largest so far, a stage after its compare (the head's next
+        // score comes 36 or more cycles later)
+        a3_v <= a2_v && !reset; a3_h <= a2_h; a3_sc <= a2_sc; a3_up <= (a2_t == 0 || a2_sc > a2_max);
+        if (a3_v && a3_up) for (int k = 0; k < 6; k = k + 1) if (a3_h == k) au_max[k] <= a3_sc;
         if (a2_v) begin
-            for (int k = 0; k < 6; k = k + 1) if (a2_h == k) begin
-                sc_hold[k] <= a2_sc;
-                if (a2_t == 0 || a2_sc > a2_max) au_max[k] <= a2_sc;
-            end
+            for (int k = 0; k < 6; k = k + 1) if (a2_h == k) sc_hold[k] <= a2_sc;
             if (a2_h == 3'd5) begin
                 au_we <= 1'b1; au_wa <= a2_t;
                 au_wd <= {a2_t[0] ? vs_buf1 : vs_buf0, a2_sc, sc_hold[4], sc_hold[3], sc_hold[2], sc_hold[1], sc_hold[0]};
             end
         end
     end
-    wire au_busy = a1_v || a1s_v || a2_v || au_we;
+    reg        a3_v, a3_up;
+    reg [2:0]  a3_h;
+    reg signed [27:0] a3_sc;
+    wire au_busy = a1_v || a1s_v || a2_v || a3_v || au_we;
     // SCB's write port: the scores, or VACC in the values' pass
     always @(*) begin
         if (dp_kind == K_OUT) begin scb_we = d4_v; scb_waddr = {2'b0, d4_j}; scb_wdata = {24'd0, vacc_new}; end
         else begin scb_we = au_we; scb_waddr = au_wa; scb_wdata = au_wd; end
     end
     // the softmax pass: t = 0..pos, 3 cycles a position; lane i does head 3i + c in cycle c
-    reg        sm_go, sm_busy;
+    reg        sm_go, sm_busy, sm_more;
     reg [8:0]  sm_t;
     reg [1:0]  sm_c;
     reg        m1_v, m2_v, m2b_v, m3_v, m4_v, m5_v, m6_v;
@@ -1459,7 +1504,14 @@ module llm_engine (
     reg signed [27:0] m1_max [0:1], m1_sc [0:1];
     reg [7:0]  m1_vs [0:1];
     reg [15:0] m2_kap [0:1];
-    reg [7:0]  m4_sh [0:1], m4_w [0:1];
+    reg [7:0]  m4_sh [0:1], m7_w [0:1];
+    reg [12:0] m7_r [0:1];
+    reg        m7_wpos [0:1];
+    reg [12:0] m7_wt [0:1];
+    reg [20:0] m7_wl [0:1];
+    reg        m8_v;
+    reg [7:0]  m8_t;
+    reg [1:0]  m8_c;
     always @(*) for (int i = 0; i < 2; i = i + 1) begin
         m1_max[i] = au_max[3 * i]; m1_sc[i] = scb_q[28 * (3 * i) +: 28]; m1_vs[i] = scb_q[168 + 8 * (3 * i) +: 8];
         m2_kap[i] = kap[3 * i];
@@ -1470,7 +1522,9 @@ module llm_engine (
             if (m2_c == c) m2_kap[i] = kap[3 * i + c];
         end
         m4_sh[i] = share_of(m4_d[i]);
-        m4_w[i]  = vw_shift(m6_p[i], m6_s[i]);
+        // m7's value weight: the shift's rounding and clip (vw_shift, in two stages)
+        m7_r[i] = m7_wpos[i] ? ((m7_wt[i] + 13'd1) >> 1) : ((|m7_wl[i][20:8]) ? 13'd255 : m7_wl[i][12:0]);
+        m7_w[i] = (|m7_r[i][12:8]) ? 8'd255 : m7_r[i][7:0];
     end
     wire [28:0] m1_diff0 = m1_max[0] - m1_sc[0], m1_diff1 = m1_max[1] - m1_sc[1];
     reg  [12:0] m3_r [0:1];                                       // rshift(dp, skap): dp < 2^33
@@ -1486,14 +1540,15 @@ module llm_engine (
     always @(posedge clk) begin
         m1_v <= 1'b0; a2b_we <= 1'b0;
         if (reset) begin
-            sm_busy <= 1'b0; m2_v <= 1'b0; m2b_v <= 1'b0; m3_v <= 1'b0; m4_v <= 1'b0; m5_v <= 1'b0; m6_v <= 1'b0; m7_v <= 1'b0;
+            sm_busy <= 1'b0; m2_v <= 1'b0; m2b_v <= 1'b0; m3_v <= 1'b0; m4_v <= 1'b0; m5_v <= 1'b0; m6_v <= 1'b0; m7_v <= 1'b0; m8_v <= 1'b0;
         end else begin
             if (sm_go) begin
-                sm_busy <= 1'b1; sm_t <= 0; sm_c <= 0;
+                sm_busy <= 1'b1; sm_t <= 0; sm_c <= 0; sm_more <= 1'b1;
                 for (int i = 0; i < H; i = i + 1) tot[i] <= 0;
-            end else if (sm_busy && sm_t <= pos) begin
+            end else if (sm_busy && sm_more) begin                // sm_more = (sm_t <= pos)
                 m1_v <= 1'b1; m1_t <= sm_t[7:0]; m1_c <= sm_c;
-                if (sm_c == 2) begin sm_c <= 0; sm_t <= sm_t + 9'd1; end else sm_c <= sm_c + 2'd1;
+                if (sm_c == 2) begin sm_c <= 0; sm_t <= sm_t + 9'd1; sm_more <= (sm_t[7:0] != pos); end
+                else sm_c <= sm_c + 2'd1;
             end
             // m1: SCB[t] was read -> the distance to the largest, capped
             m2_v <= m1_v; m2_t <= m1_t; m2_c <= m1_c;
@@ -1524,16 +1579,23 @@ module llm_engine (
                 m6_p[i] <= vw_prod(m5_sh[i], m5_vs[i]);
                 m6_s[i] <= 8'sd5 + EV - ($signed({4'b0, m5_vs[i][3:0]}) - 8'sd4);
             end
-            // m6 -> m7: the value weight
+            // m6 -> m7: the value weight's shift
             m7_v <= m6_v; m7_t <= m6_t; m7_c <= m6_c;
+            for (int i = 0; i < 2; i = i + 1) begin
+                m7_wpos[i] <= (m6_s[i] > 0);
+                m7_wt[i] <= (m6_s[i] > 13) ? 13'd0 : (m6_p[i] >> (m6_s[i][3:0] - 4'd1));
+                m7_wl[i] <= {8'd0, m6_p[i]} << (-m6_s[i][1:0]);
+            end
+            // m7 -> m8: its rounding and clip
+            m8_v <= m7_v; m8_t <= m7_t; m8_c <= m7_c;
             for (int i = 0; i < 2; i = i + 1)
-                for (int c = 0; c < 3; c = c + 1) if (m6_c == c) sm_w[3 * i + c] <= m4_w[i];
-            // m7: a position's 6 weights are in
-            if (m7_v && m7_c == 2) begin
-                a2b_we <= 1'b1; a2b_waddr <= m7_t;
+                for (int c = 0; c < 3; c = c + 1) if (m7_c == c) sm_w[3 * i + c] <= m7_w[i];
+            // m8: a position's 6 weights are in
+            if (m8_v && m8_c == 2) begin
+                a2b_we <= 1'b1; a2b_waddr <= m8_t;
                 a2b_wdata <= {sm_w[5], sm_w[4], sm_w[3], sm_w[2], sm_w[1], sm_w[0]};
             end
-            if (sm_busy && sm_t > pos && !m1_v && !m2_v && !m2b_v && !m3_v && !m4_v && !m5_v && !m6_v && !m7_v) sm_busy <= 1'b0;
+            if (sm_busy && !sm_more && !m1_v && !m2_v && !m2b_v && !m3_v && !m4_v && !m5_v && !m6_v && !m7_v && !m8_v) sm_busy <= 1'b0;
         end
     end
     // the divisions (Go << 11) / tot, head by head, one bit a cycle
@@ -1590,7 +1652,7 @@ module llm_engine (
     reg signed [23:0] o1_vacc;
     always @(*) begin
         o1_vacc = 0;
-        for (int k = 0; k < 8; k = k + 1) if (o1_l == k) o1_vacc = scb_q[24 * k +: 24];
+        o1_vacc = scb_q[24 * o1_l +: 24];
     end
     reg [20:0] o1_ro;
     always @(*) begin
@@ -1602,6 +1664,9 @@ module llm_engine (
     wire signed [26:0] ao_t = o2b_p >>> (SO - 1);
     wire signed [26:0] ao_r = (ao_t + 27'sd1) >>> 1;
     wire signed [47:0] ao_rc = clip_sym(ao_r, 7);
+    // the output pass's end, a cycle late (not in the cycle it starts)
+    reg ao_done_r;
+    always @(posedge clk) ao_done_r <= !ao_go && ao_j == 36 && !(o1_v || o1a_v || o1b_v || o1c_v || o2_v || o2b_v || o3_v);
     always @(posedge clk) begin
         if (reset) begin ao_busy <= 1'b0; o1_v <= 1'b0; o1a_v <= 1'b0; o1b_v <= 1'b0; o1c_v <= 1'b0; o2_v <= 1'b0; o2b_v <= 1'b0; o3_v <= 1'b0; end
         else begin
@@ -1630,7 +1695,7 @@ module llm_engine (
             // A3: shift and clip
             o3_v <= o2b_v; o3_j <= o2b_j; o3_l <= o2b_l;
             o3_b <= ao_rc[7:0];
-            if (ao_busy && ao_j == 36 && !o1_v && !o1a_v && !o1b_v && !o1c_v && !o2_v && !o2b_v && !o3_v) ao_busy <= 1'b0;
+            if (ao_busy && ao_done_r) ao_busy <= 1'b0;
         end
     end
     wire ao_write = o3_v;
@@ -1644,7 +1709,7 @@ module llm_engine (
     always @(posedge clk) begin
         nu_idle_r <= !nu_busy && !nu_go;
         kw_idle_r <= !kw_busy && !kw_go;
-        eu_idle_r <= !eu_busy && !eu_go && !(e1_v || e1b_v || e2_v || e2b_v || e3_v || e4_v || sqa_v || sq_v);
+        eu_idle_r <= !eu_busy && !eu_go && !(e1_v || e1b_v || e2_v || e2b_v || e3_v || e3b_v || e4_v || sqa_v || sq_v);
         sm_idle_r <= !sm_busy && !sm_go;
         ao_idle_r <= !ao_busy && !ao_go;
     end
@@ -1737,7 +1802,7 @@ module llm_engine (
                Q_CK = 6'd12, Q_CQ = 6'd13, Q_KG = 6'd14, Q_QKV = 6'd15, Q_KW = 6'd16, Q_EMBW = 6'd17,
                Q_KEYS = 6'd18, Q_SM = 6'd19, Q_VALS = 6'd20, Q_AO = 6'd21, Q_WO = 6'd22, Q_G2 = 6'd23,
                Q_N2 = 6'd24, Q_W13 = 6'd25, Q_W2 = 6'd26, Q_G3 = 6'd27, Q_N3 = 6'd28, Q_CLSC = 6'd29,
-               Q_CLSR = 6'd30, Q_NEXT = 6'd31, Q_NEXTW = 6'd32, Q_EMBW2 = 6'd33;
+               Q_CLSR = 6'd30, Q_NEXT = 6'd31, Q_NEXTW = 6'd32, Q_EMBW2 = 6'd33, Q_NEXTS = 6'd34;
     (* fsm_encoding = "one-hot" *)
     reg [5:0]  q_state;
     reg        q_hold;                   // the first cycle after a state change or a stream: the request's registers settle
@@ -1768,41 +1833,46 @@ module llm_engine (
     // each state's stream request, worked out from the state and registered: the issue then
     // only loads rd_addr, rd_len and sr_mode from registers (q_hold gives them their cycle)
     reg [3:0]  rq_mode_c, rq_mode;
-    reg [15:0] rq_oh;
+    reg [15:0] rq_oh, rq_oh_c;
     reg [20:0] rq_addr_c, rq_addr;
     reg [18:0] rq_len_c, rq_len;
     always @(*) begin
-        rq_mode_c = SR_NONE; rq_addr_c = 21'd0; rq_len_c = 19'd0;
+        rq_mode_c = SR_NONE; rq_oh_c = 16'd1 << SR_NONE; rq_addr_c = 21'd0; rq_len_c = 19'd0;
         case (q_state)
-            Q_PLEN:   begin rq_mode_c = SR_PLEN; rq_addr_c = A_PLEN; rq_len_c = 4; end
-            Q_TOK0:   begin rq_mode_c = SR_PROMPT; rq_addr_c = A_PROMPT + q_u * 128; rq_len_c = 1; end
-            Q_ROT:    begin rq_mode_c = SR_ROT; rq_addr_c = A_ROT + pos24; rq_len_c = 24; end
-            Q_FHDR:   begin rq_mode_c = SR_FHDR; rq_addr_c = A_HDR; rq_len_c = 4; end
-            Q_GE:     begin rq_mode_c = SR_G; rq_addr_c = A_GE; rq_len_c = 144; end
-            Q_EMBM:   begin rq_mode_c = SR_EMBM; rq_addr_c = q_chunk_r + q_r[9:2]; rq_len_c = 1; end
-            Q_EMB:    begin rq_mode_c = SR_EMB; rq_addr_c = emb_p1 + emb_p2; rq_len_c = q_common ? 72 : 36; end
-            Q_HDR:    begin rq_mode_c = SR_HDR; rq_addr_c = lbase + O_HDR; rq_len_c = 8; end
-            Q_G1:     begin rq_mode_c = SR_G; rq_addr_c = lbase + O_G1; rq_len_c = 144; end
-            Q_CK:     begin rq_mode_c = SR_CK; rq_addr_c = lbase + O_CK; rq_len_c = 144; end
-            Q_CQ:     begin rq_mode_c = SR_CQ; rq_addr_c = lbase + O_CQ; rq_len_c = 144; end
-            Q_KG:     begin rq_mode_c = SR_KG; rq_addr_c = lbase + O_KAP; rq_len_c = 8; end
-            Q_QKV:    begin rq_mode_c = SR_MAT; rq_addr_c = lbase + O_QKV; rq_len_c = W_QKV; end
-            Q_KEYS:   begin rq_mode_c = SR_K; rq_addr_c = q_kvbase; rq_len_c = pos39 + KV_KROW_W; end
-            Q_VALS:   begin rq_mode_c = SR_V; rq_addr_c = q_kvbase + KV_V_OFF; rq_len_c = pos36 + 19'd36; end
-            Q_WO:     begin rq_mode_c = SR_MAT; rq_addr_c = lbase + O_WO; rq_len_c = W_WO; end
-            Q_G2:     begin rq_mode_c = SR_G; rq_addr_c = lbase + O_G2; rq_len_c = 144; end
-            Q_W13:    begin rq_mode_c = SR_MAT; rq_addr_c = lbase + O_W13; rq_len_c = W_W13; end
-            Q_W2:     begin rq_mode_c = SR_MAT; rq_addr_c = lbase + O_W2; rq_len_c = W_W2; end
-            Q_G3:     begin rq_mode_c = SR_G; rq_addr_c = A_G3; rq_len_c = 144; end
-            Q_CLSC:   begin rq_mode_c = SR_MAT; rq_addr_c = A_CLS_C; rq_len_c = W_CLSC; end
-            Q_CLSR:   begin rq_mode_c = SR_MAT; rq_addr_c = A_CLS_R; rq_len_c = W_CLSR; end
-            Q_NEXT:   begin rq_mode_c = SR_PROMPT; rq_addr_c = A_PROMPT + q_u * 128 + ((pos + 9'd1) >> 1); rq_len_c = 1; end
+            Q_PLEN:   begin rq_mode_c = SR_PLEN; rq_oh_c = 16'd1 << SR_PLEN; rq_addr_c = A_PLEN; rq_len_c = 4; end
+            Q_TOK0:   begin rq_mode_c = SR_PROMPT; rq_oh_c = 16'd1 << SR_PROMPT; rq_addr_c = A_PROMPT + q_u * 128; rq_len_c = 1; end
+            Q_ROT:    begin rq_mode_c = SR_ROT; rq_oh_c = 16'd1 << SR_ROT; rq_addr_c = A_ROT + pos24; rq_len_c = 24; end
+            Q_FHDR:   begin rq_mode_c = SR_FHDR; rq_oh_c = 16'd1 << SR_FHDR; rq_addr_c = A_HDR; rq_len_c = 4; end
+            Q_GE:     begin rq_mode_c = SR_G; rq_oh_c = 16'd1 << SR_G; rq_addr_c = A_GE; rq_len_c = 144; end
+            Q_EMBM:   begin rq_mode_c = SR_EMBM; rq_oh_c = 16'd1 << SR_EMBM; rq_addr_c = q_chunk_r + q_r[9:2]; rq_len_c = 1; end
+            Q_EMB:    begin rq_mode_c = SR_EMB; rq_oh_c = 16'd1 << SR_EMB; rq_addr_c = emb_p1 + emb_p2; rq_len_c = q_common ? 72 : 36; end
+            Q_HDR:    begin rq_mode_c = SR_HDR; rq_oh_c = 16'd1 << SR_HDR; rq_addr_c = lbase + O_HDR; rq_len_c = 8; end
+            Q_G1:     begin rq_mode_c = SR_G; rq_oh_c = 16'd1 << SR_G; rq_addr_c = lbase + O_G1; rq_len_c = 144; end
+            Q_CK:     begin rq_mode_c = SR_CK; rq_oh_c = 16'd1 << SR_CK; rq_addr_c = lbase + O_CK; rq_len_c = 144; end
+            Q_CQ:     begin rq_mode_c = SR_CQ; rq_oh_c = 16'd1 << SR_CQ; rq_addr_c = lbase + O_CQ; rq_len_c = 144; end
+            Q_KG:     begin rq_mode_c = SR_KG; rq_oh_c = 16'd1 << SR_KG; rq_addr_c = lbase + O_KAP; rq_len_c = 8; end
+            Q_QKV:    begin rq_mode_c = SR_MAT; rq_oh_c = 16'd1 << SR_MAT; rq_addr_c = lbase + O_QKV; rq_len_c = W_QKV; end
+            Q_KEYS:   begin rq_mode_c = SR_K; rq_oh_c = 16'd1 << SR_K; rq_addr_c = q_kvbase; rq_len_c = pos39 + KV_KROW_W; end
+            Q_VALS:   begin rq_mode_c = SR_V; rq_oh_c = 16'd1 << SR_V; rq_addr_c = q_kvbase + KV_V_OFF; rq_len_c = pos36 + 19'd36; end
+            Q_WO:     begin rq_mode_c = SR_MAT; rq_oh_c = 16'd1 << SR_MAT; rq_addr_c = lbase + O_WO; rq_len_c = W_WO; end
+            Q_G2:     begin rq_mode_c = SR_G; rq_oh_c = 16'd1 << SR_G; rq_addr_c = lbase + O_G2; rq_len_c = 144; end
+            Q_W13:    begin rq_mode_c = SR_MAT; rq_oh_c = 16'd1 << SR_MAT; rq_addr_c = lbase + O_W13; rq_len_c = W_W13; end
+            Q_W2:     begin rq_mode_c = SR_MAT; rq_oh_c = 16'd1 << SR_MAT; rq_addr_c = lbase + O_W2; rq_len_c = W_W2; end
+            Q_G3:     begin rq_mode_c = SR_G; rq_oh_c = 16'd1 << SR_G; rq_addr_c = A_G3; rq_len_c = 144; end
+            Q_CLSC:   begin rq_mode_c = SR_MAT; rq_oh_c = 16'd1 << SR_MAT; rq_addr_c = A_CLS_C; rq_len_c = W_CLSC; end
+            Q_CLSR:   begin rq_mode_c = SR_MAT; rq_oh_c = 16'd1 << SR_MAT; rq_addr_c = A_CLS_R; rq_len_c = W_CLSR; end
+            Q_NEXT:   if (nx_more) begin rq_mode_c = SR_PROMPT; rq_oh_c = 16'd1 << SR_PROMPT; rq_addr_c = A_PROMPT + q_u * 128 + ((pos + 9'd1) >> 1); rq_len_c = 1; end
             default: ;
         endcase
     end
     reg nx_more;                         // Q_NEXT: user q_u's prompt has a word after pos
+    reg nx_last;                         // Q_NEXTW: pos is the run's last position
+    // the issue: the registered request is the current state's (q_hold has given it its cycle),
+    // and no stream is out; one LUT, so rd_addr, rd_len and sr_mode load from registers on it
+    wire rq_go = !rq_oh[SR_NONE] && !q_issued && !q_hold && !sd_busy_r;
     always @(posedge clk) begin
-        rq_mode <= rq_mode_c; rq_oh <= 16'd1 << rq_mode_c; rq_addr <= rq_addr_c; rq_len <= rq_len_c;
+        rq_mode <= rq_mode_c; rq_oh <= rq_oh_c; rq_addr <= rq_addr_c; rq_len <= rq_len_c;
+        nx_last <= (pos + 8'd1 == steps);
         nx_more <= (pos + 9'd1 < plen[q_u]);
         q_chunk_r <= q_chunk;
         emb_p1 <= q_chunk_r + q_mw;
@@ -1822,7 +1892,7 @@ module llm_engine (
     endtask
     task automatic matrix(input [12:0] rows, input [6:0] rw, input int8, input region, input [2:0] mode);
         begin
-            mat_rows <= rows; mat_rw <= rw; dp_int8 <= int8; dp_region <= region;
+            mat_rows <= rows; mat_rw <= rw; mat_rwm1 <= rw - 7'd1; dp_int8 <= int8; dp_region <= region;
             dp_kind <= K_MAT; pp_mode <= mode;
         end
     endtask
@@ -1833,6 +1903,7 @@ module llm_engine (
         q_hold <= 1'b0;
         rd_go <= 1'b0; nu_go <= 1'b0; eu_go <= 1'b0; sm_go <= 1'b0; dv_go <= 1'b0; ao_go <= 1'b0; kw_go <= 1'b0;
         ckpt <= 1'b0; tok_valid <= 1'b0;
+        if (rq_go && !reset) issue_rq();
         if (reset) begin
             go_to(Q_IDLE); running <= 1'b0; stream_done(); sr_mode <= SR_NONE; sr_oh <= 16'd1 << SR_NONE;
         end else case (q_state)
@@ -1840,36 +1911,32 @@ module llm_engine (
                 running <= 1'b1; steps <= nsteps; pos <= 0; pos24 <= 0; pos36 <= 0; pos39 <= 0;
                 stream_done(); go_to(Q_PLEN);
             end
-            Q_PLEN: if (!q_issued) begin if (!sd_busy_r && !q_hold) issue_rq(); end
-                    else if (q_ready) begin stream_done(); q_u <= 0; go_to(Q_TOK0); end
+            Q_PLEN: if (q_issued && q_ready) begin stream_done(); q_u <= 0; go_to(Q_TOK0); end
             Q_TOK0: if (!q_issued) begin
-                        if (!sd_busy_r && !q_hold) begin au_u <= q_u; sr_prompt_half <= 0; issue_rq(); end
+                        if (rq_go) begin au_u <= q_u; sr_prompt_half <= 0; end
                     end else if (q_ready) begin
                         stream_done(); tok[q_u] <= sr_prompt_row;
                         if (q_u == U - 1) go_to(Q_ROT); else q_u <= q_u + 3'd1;
                     end
             // ---- one position
-            Q_ROT: if (!q_issued) begin if (!sd_busy_r && !q_hold) issue_rq(); end
-                   else if (q_ready) begin stream_done(); go_to(Q_FHDR); end
-            Q_FHDR: if (!q_issued) begin if (!sd_busy_r && !q_hold) issue_rq(); end
-                    else if (q_ready) begin stream_done(); go_to(Q_GE); end
-            Q_GE: if (!q_issued) begin if (!sd_busy_r && !q_hold) issue_rq(); end
-                  else if (q_ready) begin stream_done(); q_u <= 0; go_to(Q_EMBW); end
+            Q_ROT: if (q_issued && q_ready) begin stream_done(); go_to(Q_FHDR); end
+            Q_FHDR: if (q_issued && q_ready) begin stream_done(); go_to(Q_GE); end
+            Q_GE: if (q_issued && q_ready) begin stream_done(); q_u <= 0; go_to(Q_EMBW); end
             Q_EMBW: go_to(Q_EMBW2);         // q_common, q_r follow the new q_u
             Q_EMBW2: go_to(Q_EMBM);         // q_chunk_r follows them
             Q_EMBM: if (!q_issued) begin
-                        if (!sd_busy_r && !q_hold) begin
-                            sr_m_byte <= q_r[1:0]; issue_rq();
+                        if (rq_go) begin
+                            sr_m_byte <= q_r[1:0];
                         end
                     end else if (q_ready) begin stream_done(); go_to(Q_EMB); end
             Q_EMB: if (!q_issued) begin
-                       if (!sd_busy_r && !q_hold) begin
+                       if (rq_go) begin
                            sr_emb8 <= q_common;
-                           issue_rq();
                        end
                    end else if (q_ready) begin
                        stream_done(); eu_go <= 1'b1; eu_u <= q_u; eu_int8 <= q_common;
-                       eu_she <= q_common ? shec : sher; go_to(Q_EMBRUN);
+                       eu_she <= q_common ? shec : sher; eu_sh3 <= (q_common ? shec[2:0] : sher[2:0]) - 3'd7;
+                       go_to(Q_EMBRUN);
                    end
             Q_EMBRUN: if (!eu_go && eu_idle_r) begin
                           if (q_u == U - 1) begin
@@ -1877,91 +1944,77 @@ module llm_engine (
                           end else begin q_u <= q_u + 3'd1; go_to(Q_EMBW); end
                       end
             // ---- a layer
-            Q_HDR: if (!q_issued) begin if (!sd_busy_r && !q_hold) issue_rq(); end
-                   else if (q_ready) begin stream_done(); go_to(Q_G1); end
-            Q_G1: if (!q_issued) begin if (!sd_busy_r && !q_hold) issue_rq(); end
-                  else if (q_ready) begin stream_done(); nu_go <= 1'b1; nu_s2 <= n1s2; go_to(Q_N1); end
+            Q_HDR: if (q_issued && q_ready) begin stream_done(); go_to(Q_G1); end
+            Q_G1: if (q_issued && q_ready) begin stream_done(); nu_go <= 1'b1; nu_s2 <= n1s2; go_to(Q_N1); end
             Q_N1: if (!nu_go && nu_idle_r) begin mark(q_cb); go_to(Q_CK); end
-            Q_CK: if (!q_issued) begin if (!sd_busy_r && !q_hold) issue_rq(); end
-                  else if (q_ready) begin stream_done(); go_to(Q_CQ); end
-            Q_CQ: if (!q_issued) begin if (!sd_busy_r && !q_hold) issue_rq(); end
-                  else if (q_ready) begin
+            Q_CK: if (q_issued && q_ready) begin stream_done(); go_to(Q_CQ); end
+            Q_CQ: if (q_issued && q_ready) begin
                       stream_done(); go_to(Q_KG);
                       matrix(13'd864, 7'd36, 1'b0, 1'b0, P_QKV);
                   end
-            Q_KG: if (!q_issued) begin if (!sd_busy_r && !q_hold) issue_rq(); end
-                  else if (q_ready) begin stream_done(); go_to(Q_QKV); end
-            Q_QKV: if (!q_issued) begin if (!sd_busy_r && !q_hold) issue_rq(); end
-                   else if (q_ready) begin
+            Q_KG: if (q_issued && q_ready) begin stream_done(); go_to(Q_QKV); end
+            Q_QKV: if (q_issued && q_ready) begin
                        stream_done(); mark(q_cb + 8'd1); kw_go <= 1'b1; go_to(Q_KW);
                    end
             Q_KW: if (!kw_go && kw_idle_r) begin q_u <= 0; dp_kind <= K_SC; dp_int8 <= 1'b0; go_to(Q_KEYS); end
             // ---- attention, user by user
             Q_KEYS: if (!q_issued) begin
-                        if (!sd_busy_r && !q_hold) begin au_u <= q_u; issue_rq(); end
+                        if (rq_go) begin au_u <= q_u; end
                     end
                     else if (q_ready) begin stream_done(); sm_go <= 1'b1; go_to(Q_SM); end
             Q_SM: if (!sm_go && sm_idle_r) begin dv_go <= 1'b1; dp_kind <= K_OUT; go_to(Q_VALS); end
-            Q_VALS: if (!q_issued) begin if (!sd_busy_r && !q_hold) issue_rq(); end
-                    else if (q_ready) begin stream_done(); ao_go <= 1'b1; go_to(Q_AO); end
+            Q_VALS: if (q_issued && q_ready) begin stream_done(); ao_go <= 1'b1; go_to(Q_AO); end
             Q_AO: if (!ao_go && ao_idle_r) begin
                       if (q_u == U - 1) begin
                           mark(q_cb + 8'd2); go_to(Q_WO);
                           matrix(13'd288, 7'd36, 1'b0, 1'b0, P_RES); layer_w2 <= 1'b0;
                       end else begin q_u <= q_u + 3'd1; dp_kind <= K_SC; go_to(Q_KEYS); end
                   end
-            Q_WO: if (!q_issued) begin if (!sd_busy_r && !q_hold) issue_rq(); end
-                  else if (q_ready) begin stream_done(); mark(q_cb + 8'd3); go_to(Q_G2); end
-            Q_G2: if (!q_issued) begin if (!sd_busy_r && !q_hold) issue_rq(); end
-                  else if (q_ready) begin stream_done(); nu_go <= 1'b1; nu_s2 <= n2s2; go_to(Q_N2); end
+            Q_WO: if (q_issued && q_ready) begin stream_done(); mark(q_cb + 8'd3); go_to(Q_G2); end
+            Q_G2: if (q_issued && q_ready) begin stream_done(); nu_go <= 1'b1; nu_s2 <= n2s2; go_to(Q_N2); end
             Q_N2: if (!nu_go && nu_idle_r) begin
                       mark(q_cb + 8'd4); go_to(Q_W13); matrix(13'd1536, 7'd36, 1'b0, 1'b0, P_W13);
                   end
-            Q_W13: if (!q_issued) begin if (!sd_busy_r && !q_hold) issue_rq(); end
-                   else if (q_ready) begin
+            Q_W13: if (q_issued && q_ready) begin
                        stream_done(); mark(q_cb + 8'd5); go_to(Q_W2);
                        matrix(13'd288, 7'd96, 1'b0, 1'b1, P_RES); layer_w2 <= 1'b1;
                    end
-            Q_W2: if (!q_issued) begin if (!sd_busy_r && !q_hold) issue_rq(); end
-                  else if (q_ready) begin
+            Q_W2: if (q_issued && q_ready) begin
                       stream_done(); mark(q_cb + 8'd6);
                       if (layer == 5) go_to(Q_G3);
                       else begin layer <= layer + 3'd1; lbase <= lbase + LAYER_W; go_to(Q_HDR); end
                   end
             // ---- the word scores
-            Q_G3: if (!q_issued) begin if (!sd_busy_r && !q_hold) issue_rq(); end
-                  else if (q_ready) begin stream_done(); nu_go <= 1'b1; nu_s2 <= n3s2; go_to(Q_N3); end
+            Q_G3: if (q_issued && q_ready) begin stream_done(); nu_go <= 1'b1; nu_s2 <= n3s2; go_to(Q_N3); end
             Q_N3: if (!nu_go && nu_idle_r) begin
                       mark(8'd112); go_to(Q_CLSC); matrix(13'd3584, 7'd72, 1'b1, 1'b0, P_CLS);
                       pp_sh <= shc; pp_base <= 0;
                   end
-            Q_CLSC: if (!q_issued) begin if (!sd_busy_r && !q_hold) issue_rq(); end
-                    else if (q_ready) begin
+            Q_CLSC: if (q_issued && q_ready) begin
                         stream_done(); go_to(Q_CLSR);
                         matrix(13'd3416, 7'd36, 1'b0, 1'b0, P_CLS); pp_sh <= shr; pp_base <= COMMON;
                     end
-            Q_CLSR: if (!q_issued) begin if (!sd_busy_r && !q_hold) issue_rq(); end
-                    else if (q_ready) begin stream_done(); mark(8'd113); q_u <= 0; go_to(Q_NEXT); end
+            Q_CLSR: if (q_issued && q_ready) begin stream_done(); mark(8'd113); q_u <= 0; go_to(Q_NEXTS); end
             // ---- each user's next word: its prompt's, or the likeliest
-            Q_NEXT: if (q_hold) begin end           // nx_more follows the new q_u
+            Q_NEXTS: go_to(Q_NEXT);             // nx_more follows the new q_u
+            Q_NEXT: if (q_hold) begin end           // its request follows nx_more
                     else if (nx_more) begin
                         if (!q_issued) begin
-                            if (!sd_busy_r && !q_hold) begin
+                            if (rq_go) begin
                                 au_u <= q_u; sr_prompt_half <= pos[0] ? 2'd0 : 2'd1;
-                                issue_rq();
                             end
                         end else if (q_ready) begin stream_done(); tok[q_u] <= sr_prompt_row; go_to(Q_NEXTW); end
                     end else begin tok[q_u] <= arg[q_u]; go_to(Q_NEXTW); end
             Q_NEXTW: begin
                 tok_valid <= 1'b1; tok_user <= q_u; tok_row <= tok[q_u]; tok_pos <= pos;
                 if (q_u == U - 1) begin
-                    if (pos + 8'd1 == steps) begin running <= 1'b0; go_to(Q_IDLE); end
+                    if (nx_last) begin running <= 1'b0; go_to(Q_IDLE); end
                     else begin
                         pos <= pos + 8'd1; pos24 <= pos24 + 19'd24; pos36 <= pos36 + 19'd36; pos39 <= pos39 + KV_KROW_W;
                         go_to(Q_ROT);
                     end
                     q_u <= 0;
-                end else begin q_u <= q_u + 3'd1; go_to(Q_NEXT); end
+                end else begin q_u <= q_u + 3'd1; go_to(Q_NEXTS); end
             end
             default: go_to(Q_IDLE);
         endcase

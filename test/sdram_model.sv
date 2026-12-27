@@ -7,7 +7,8 @@
 // It decodes the standard command set on its own clock (the controller runs
 // it 180 degrees out of phase with sys_clk, as the board does), honours the
 // mode register's burst length and CAS latency, applies DQM byte masks on
-// writes, and drives read data CL clocks after READ. It also CHECKS the
+// writes, and drives read data CL clocks after READ, leaving off the bus the
+// bytes whose DQM was high two clocks before (the read mask's latency). It also CHECKS the
 // protocol, so a controller bug fails the simulation instead of silently
 // reading garbage: access before LOAD MODE, READ/WRITE to a closed bank,
 // ACTIVE to an open bank, ACTIVE->READ/WRITE sooner than tRCD, PRECHARGE->
@@ -68,7 +69,10 @@ module sdram_model #(
     initial for (i = 0; i < 8; i = i + 1) rd_v[i] = 1'b0;
     reg [31:0] dq_out;
     reg        dq_oe = 1'b0;
-    assign #1 dq = dq_oe ? dq_out : 32'bz;
+    reg [3:0]  dqm_d1 = 4'b1111;         // DQM at the last edge
+    reg [3:0]  dq_be  = 4'b0000;         // the bytes of this beat that DQM let out
+    assign #1 dq = {dq_oe && dq_be[3] ? dq_out[31:24] : 8'bz, dq_oe && dq_be[2] ? dq_out[23:16] : 8'bz,
+                    dq_oe && dq_be[1] ? dq_out[15:8]  : 8'bz, dq_oe && dq_be[0] ? dq_out[7:0]   : 8'bz};
 
     // write burst in progress
     integer    wr_left = 0;
@@ -96,6 +100,8 @@ module sdram_model #(
         // drive the read pipeline
         dq_oe  <= rd_v[0];
         dq_out <= rd_data[0];
+        dq_be  <= ~dqm_d1;               // the beat after this edge is the one DQM two edges back masks
+        dqm_d1 <= dqm;
         for (k = 0; k < 7; k = k + 1) begin rd_v[k] = rd_v[k+1]; rd_data[k] = rd_data[k+1]; end
         rd_v[7] = 1'b0;
         // auto-precharge after a read burst

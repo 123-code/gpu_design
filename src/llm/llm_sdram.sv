@@ -93,10 +93,11 @@ module llm_sdram #(
     reg [20:0] pend_a;
     reg [18:0] pend_n;
     wire       go_now = rd_go || wr_go;
-    wire       req    = go_now || pend;
-    wire       req_we = go_now ? wr_go : pend_we;
-    wire [20:0] req_a = go_now ? (wr_go ? wr_addr : rd_addr) : pend_a;
-    wire [18:0] req_n = go_now ? (wr_go ? wr_len : rd_len) : pend_n;
+    // every request waits a cycle in pend: S_IDLE takes it from registers
+    wire       req    = pend;
+    wire       req_we = pend_we;
+    wire [20:0] req_a = pend_a;
+    wire [18:0] req_n = pend_n;
     assign busy = (state != S_IDLE) || go_now || pend;
 
     // the run
@@ -150,7 +151,6 @@ module llm_sdram #(
     // when it reaches index 0.
     localparam PIPE = CL + CAP + 3;
     reg [PIPE-1:0] rp_v;                 // a beat arrives in i cycles: bit i
-    reg [20:0]     rp_w [0:PIPE-1];      // ... and its word address
     integer i;
 
     always @(posedge clk) begin
@@ -162,9 +162,6 @@ module llm_sdram #(
             wbeat <= 2'd0; wactive <= 1'b0; wword <= 21'd0; wr_next_r <= 1'b0;
             rp_v <= {PIPE{1'b0}}; rd_valid <= 1'b0; pend <= 1'b0;
         end else begin
-            if (go_now && state != S_IDLE) begin
-                pend <= 1'b1; pend_we <= wr_go; pend_a <= wr_go ? wr_addr : rd_addr; pend_n <= wr_go ? wr_len : rd_len;
-            end
             cmd <= C_NOP;
             cnt <= cnt + 16'd1;
             if (state != S_INIT) begin
@@ -176,12 +173,11 @@ module llm_sdram #(
 
             // ---- read data
             rd_valid <= 1'b0;
-            if (rp_v[0] && rp_w[0] >= first && rp_w[0] <= last) begin
+            if (rp_v[0]) begin                             // (only the run's words are marked)
                 rd_valid <= 1'b1;
                 rd_data  <= sdram_dq;
             end
             rp_v <= rp_v >> 1;
-            for (i = 0; i < PIPE - 1; i = i + 1) rp_w[i] <= rp_w[i + 1];
 
             // ---- wr_next for the next cycle: S_WAIT's last cycle (beat 0 of the first burst),
             // slot 3 before another burst (its beat 0), slot 0 (beat 1), beats 1 and 2 (beats 2, 3)
@@ -190,12 +186,15 @@ module llm_sdram #(
                       || (state == S_RUN && slot == 2'd0 && we_run && bmask[1])
                       || (wactive && wbeat == 2'd1 && wmask[2])
                       || (wactive && wbeat == 2'd2 && wmask[3]);
-            // ---- write data: the beats after a WRITE
+            // ---- the data bus: a write beat's word and byte mask in the cycle wr_next takes it,
+            // all bytes masked between a write run's beats, and none masked otherwise: a read's
+            // data comes out only where DQM was low two clocks before
+            dq_out    <= wr_next_r ? wr_data : 32'd0;
+            sdram_dqm <= wr_next_r ? ~wr_be : (we_run ? 4'b1111 : 4'b0000);
+            // ---- write beats after a WRITE
             if (wactive) begin
                 wword <= wword + 21'd1;
                 wbeat <= wbeat + 2'd1;
-                dq_out    <= wr_next ? wr_data : 32'd0;
-                sdram_dqm <= wr_next ? ~wr_be : 4'b1111;
                 if (wbeat == 2'd3) wactive <= 1'b0;
             end
 
@@ -260,12 +259,8 @@ module llm_sdram #(
                             // beat 0 now, with the command
                             wactive <= 1'b1; wbeat <= 2'd1; wword <= ptr + 21'd1;
                             dq_oe <= 1'b1;
-                            dq_out    <= wr_next_r ? wr_data : 32'd0;   // (= w_beat0)
-                            sdram_dqm <= wr_next_r ? ~wr_be : 4'b1111;
                         end else begin
-                            rp_v[PIPE-1 -: 4] <= 4'b1111;
-                            rp_w[PIPE-1] <= ptr + 21'd3; rp_w[PIPE-2] <= ptr + 21'd2;
-                            rp_w[PIPE-3] <= ptr + 21'd1; rp_w[PIPE-4] <= ptr;
+                            rp_v[PIPE-1 -: 4] <= bmask;           // beat k at PIPE-4+k
                         end
                         ptr <= nxt;
                     end
@@ -307,6 +302,11 @@ module llm_sdram #(
                 end
                 default: state <= S_IDLE;
             endcase
+            // a request is held until S_IDLE takes it (after the case, so that a request that
+            // comes as another is taken is kept)
+            if (go_now) begin
+                pend <= 1'b1; pend_we <= wr_go; pend_a <= wr_go ? wr_addr : rd_addr; pend_n <= wr_go ? wr_len : rd_len;
+            end
         end
     end
 endmodule
