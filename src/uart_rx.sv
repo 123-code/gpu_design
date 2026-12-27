@@ -22,7 +22,10 @@ module uart_rx #(
     localparam IDLE = 2'b00, START = 2'b01, DATA = 2'b10, STOP = 2'b11;
 
     reg [1:0]  state;
-    reg [15:0] tick; //sfa estandard size, so timer soesnt overflow if baud rate is slower
+    // the bit timer: wide enough for BIT_TICK (it never passes it), so its compares and its add are
+    // no wider than the clock and baud rate need
+    localparam integer TW = $clog2(BIT_TICK + 1);
+    reg [TW-1:0] tick;
     reg [2:0]  bit_index;
     reg [7:0]  shift_reg;
 

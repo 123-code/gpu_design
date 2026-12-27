@@ -1166,14 +1166,13 @@ module llm_engine (
         s1_v <= 1'b0; s0_v <= 1'b0;
         if (reset) begin
             hj_state <= HJ_IDLE; s0c_v <= 1'b0; s1r_v <= 1'b0; s1s_v <= 1'b0; s2_v <= 1'b0; s3_v <= 1'b0; s0b_v <= 1'b0; s3_q <= 1'b0; hj_quant_done <= 1'b0; sc_busy <= 1'b0;
-            sc_ld <= 1'b0; s3_kv <= 1'b0;
+            sc_ld <= 1'b0; s3_kv <= 1'b0; hj_a <= 0;
         end else begin
             if (hj_req && hj_state != HJ_IDLE) $display("llm_engine: a head job came while one was running");
             case (hj_state)
                 HJ_IDLE: if (hj_req) begin
                     hj_kind <= hj_req_kind; hj_head <= hj_req_head; hj_u <= 0;
-                    hj_a <= 0;
-                    hj_state <= (hj_req_kind == 2'd1) ? HJ_SCALE : HJ_LOAD;
+                    hj_state <= (hj_req_kind == 2'd1) ? HJ_SCALE : HJ_LOAD;   // (hj_a is 0: LOAD left it so)
                 end
                 HJ_LOAD: begin
                     // tb_q is the group read last cycle
@@ -1227,7 +1226,7 @@ module llm_engine (
                         end
                         if (hj_u == U - 1) hj_state <= HJ_IDLE;
                         else begin
-                            hj_u <= hj_u + 3'd1; hj_a <= 0;
+                            hj_u <= hj_u + 3'd1;
                             hj_state <= (hj_kind == 2'd1) ? HJ_SCALE : HJ_LOAD;
                         end
                     end
@@ -1949,7 +1948,7 @@ module llm_engine (
             Q_KG:     begin rq_mode_c = SR_KG; rq_oh_c = 16'd1 << SR_KG; rqb_addr_c = lbase + O_KAP; rqb_len_c = 8; end
             Q_QKV:    begin rq_mode_c = SR_MAT; rq_oh_c = 16'd1 << SR_MAT; rqb_addr_c = lbase + O_QKV; rqb_len_c = W_QKV; end
             Q_KEYS:   begin rq_mode_c = SR_K; rq_oh_c = 16'd1 << SR_K; rqb_addr_c = q_kvbase; rqb_len_c = pos39 + KV_KROW_W; end
-            Q_VALS:   begin rq_mode_c = SR_V; rq_oh_c = 16'd1 << SR_V; rqb_addr_c = q_kvbase + KV_V_OFF; rqb_len_c = pos36 + 19'd36; end
+            Q_VALS:   begin rq_mode_c = SR_V; rq_oh_c = 16'd1 << SR_V; rqb_addr_c = rq_kvv; rqb_len_c = pos36 + 19'd36; end
             Q_WO:     begin rq_mode_c = SR_MAT; rq_oh_c = 16'd1 << SR_MAT; rqb_addr_c = lbase + O_WO; rqb_len_c = W_WO; end
             Q_G2:     begin rq_mode_c = SR_G; rq_oh_c = 16'd1 << SR_G; rqb_addr_c = lbase + O_G2; rqb_len_c = 144; end
             Q_W13:    begin rq_mode_c = SR_MAT; rq_oh_c = 16'd1 << SR_MAT; rqb_addr_c = lbase + O_W13; rqb_len_c = W_W13; end
@@ -1957,7 +1956,7 @@ module llm_engine (
             Q_G3:     begin rq_mode_c = SR_G; rq_oh_c = 16'd1 << SR_G; rqb_addr_c = A_G3; rqb_len_c = 144; end
             Q_CLSC:   begin rq_mode_c = SR_MAT; rq_oh_c = 16'd1 << SR_MAT; rqb_addr_c = A_CLS_C; rqb_len_c = W_CLSC; end
             Q_CLSR:   begin rq_mode_c = SR_MAT; rq_oh_c = 16'd1 << SR_MAT; rqb_addr_c = A_CLS_R; rqb_len_c = W_CLSR; end
-            Q_NEXT:   if (nx_more) begin rq_mode_c = SR_PROMPT; rq_oh_c = 16'd1 << SR_PROMPT; rqb_addr_c = A_PROMPT + q_u * 128 + ((pos + 9'd1) >> 1); rqb_len_c = 1; end
+            Q_NEXT:   if (nx_more) begin rq_mode_c = SR_PROMPT; rq_oh_c = 16'd1 << SR_PROMPT; rqb_addr_c = rq_prm; rqb_len_c = 1; end
             default: ;
         endcase
     end
@@ -1982,6 +1981,7 @@ module llm_engine (
     end
     reg nx_more;                         // Q_NEXT: user q_u's prompt has a word after pos (2 cycles after q_u)
     reg [8:0]  pos1, plen_q;
+    reg [20:0] rq_kvv, rq_prm;
     reg nx_last;                         // Q_NEXTW: pos is the run's last position
     reg nxw_step;
     // the issue: the registered request is the current state's (q_hold has given it its cycle),
@@ -1993,6 +1993,8 @@ module llm_engine (
         nx_last <= (pos + 8'd1 == steps);
         nxw_step <= (q_u == U - 1) && !nx_last;              // Q_NEXTW: the last user, not the last position
         pos1 <= pos + 9'd1; plen_q <= plen[q_u];
+        rq_kvv <= q_kvbase + KV_V_OFF;                          // Q_VALS's row (q_u set long before)
+        rq_prm <= A_PROMPT + q_u * 128 + (pos1 >> 1);           // Q_NEXT's word (q_u set 2+ cycles before)
         nx_more <= (pos1 < plen_q);
         q_chunk_r <= q_chunk;
         emb_p1 <= q_chunk_r + q_mw;
