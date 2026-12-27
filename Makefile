@@ -24,6 +24,16 @@ regress-full:   ## regress + the slow end-to-end sims + a 50-model fuzz
 	cd software && python3 fuzz_mlc.py --n 10 --seed 1 --stream
 	cd software && python3 fuzz_mlc.py --n 10 --seed 1 --tc --deep
 
+# ---- ASIC: one module through the open-source SkyWater 130 flow (asic/sky130/README.md) ----
+SKY_TOP ?= core
+SKY_PERIOD ?= 10
+SKY_UTIL ?= 45
+SKY_ARGS ?= $(if $(filter core,$(SKY_TOP)),-set BLOCK_DIM 8)
+sky130-setup:   ## Install yosys, OpenROAD and the sky130 PDK into asic/sky130/tools (Linux, about 2 GB)
+	bash asic/sky130/setup.sh
+sky130:         ## Synthesize, place and route one module on sky130. Usage: make sky130 SKY_TOP=core SKY_PERIOD=10 SKY_UTIL=45
+	bash asic/sky130/run.sh $(SKY_TOP) $(SKY_PERIOD) $(SKY_UTIL) $(SKY_ARGS)
+
 # Run any testbench under Verilator (the tool the job posting names) instead of
 # iverilog. Verilator is a stricter linter and much faster; --timing lets it
 # handle the #-delay testbenches. Usage: make sim-vl TB=test/tb_mac32.sv
