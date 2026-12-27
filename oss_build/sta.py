@@ -210,6 +210,8 @@ def main():
     a.add_argument("--paths", type=int, default=1, help="print this many of the slowest paths of each clock pair")
     a.add_argument("--dsp", type=float, default=DSP_NS, help="ns through a multiplier without registers (assumed: %(default)s)")
     a.add_argument("--corner", choices=("fast", "typ", "slow"), default="slow")
+    a.add_argument("--groups", type=int, default=0,
+                   help="also list the slowest N groups of endpoints inside one clock, by register name")
     a = a.parse_args()
     global CORNER
     CORNER = ("fast", "typ", "slow").index(a.corner)
@@ -220,6 +222,18 @@ def main():
             best = worst.setdefault((start, clk), {})
             if cell not in best or t + setup > best[cell][0]:   # one path per endpoint cell
                 best[cell] = t + setup, how
+    if a.groups:
+        # a register's bits are cells named <name>_DFF..._Q_<i>: one line per register, its slowest bit
+        groups = {}
+        for (start, clk), found in worst.items():
+            if start != clk:
+                continue
+            for cell, (t, _) in found.items():
+                g = re.sub(r"_DFF\w*$", "", re.sub(r"_DFF[A-Z]*_Q(_\d+)?.*$", "", cell))
+                if t > groups.get(g, (0.,))[0]:
+                    groups[g] = (t, cell)
+        for g, (t, cell) in sorted(groups.items(), key=lambda x: -x[1][0])[:a.groups]:
+            print(f"  {t:6.2f} ns  {g}")
     for (start, clk), found in sorted(worst.items(), key=lambda x: -max(v[0] for v in x[1].values())):
         top = sorted(found.values(), key=lambda v: -v[0])[:a.paths]
         ns = top[0][0]

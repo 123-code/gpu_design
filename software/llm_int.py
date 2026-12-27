@@ -5,11 +5,11 @@
     python3 llm_int.py --eval           how close they are to the original model
     python3 llm_int.py --image          the SDRAM image the engine runs from (build/llm/engine.bin)
 
-The decode engine (src/llm_engine.sv) runs the whole model by itself: every
-matrix product, both halves of attention, and every element-wise step. This
-file says exactly what it computes, in integers, and `forward` computes the
-same thing for whole stories at once. The engine is checked against it bit
-for bit.
+The decode engine (src/llm/llm_engine.sv) runs the whole model by itself:
+every matrix product, both halves of attention, and every element-wise step.
+This file says exactly what it computes, in integers: `Engine` step by step
+from the engine's own SDRAM image, `Fit.run` for whole stories at once. The
+engine is checked against `Engine` bit for bit (software/llm_engine.py).
 
 What has to fit, for 8 users in step, in the 8 MB:
   weights      int4, one 8-bit multiplier per row (1 byte), and the common
@@ -47,6 +47,7 @@ KV_E0 = 4                                    # scale byte: (mantissa - 16) << 4 
 QK_LIM = (1 << 12) - 1                       # keys and queries out of the matrix: 13 bits
 H_LIM = (1 << 17) - 1                        # ... and after the Hadamard rotation: 18 bits
 DIFF_LIM = (1 << 17) - 1                     # score distances: 18 bits
+ACC_LIM = (1 << 17) - 1                      # the attention's weighted sum: 18 bits
 # Shifts the engine has as constants (they hardly vary between layers; as
 # constants they cost no shifter): the keys' and queries' gains, the shares'
 # scale, the attention output.
@@ -173,8 +174,9 @@ def weights(a, m, e, EV):
 
 
 def att_out(acc, tot, Go, so):
-    """The weighted sum over the shares' total, times a gain: 8 bits."""
-    return clip(rshift(acc * ((Go << 11) // tot), so), -127, 127)
+    """The weighted sum over the shares' total, times a gain: 8 bits. The sum is clipped to
+    18 bits first, as the engine keeps it (on the eval stories it stays under 2^15)."""
+    return clip(rshift(clip(acc, -ACC_LIM, ACC_LIM) * ((Go << 11) // tot), so), -127, 127)
 
 
 def shares(sc, kap, skap):
@@ -625,6 +627,15 @@ def svh(path):
         out.append(f"localparam integer {name}_CHUNK_W = {w(c[1][0]) if len(c) > 1 else 0};    // a full chunk")
         out.append(f"localparam integer {name}_LAST = {len(c) - 1};          // the last chunk, and its multipliers' words")
         out.append(f"localparam integer {name}_LAST_MW = {w(c[-1][1] - c[-1][0])};")
+    # each user's and layer's cache block, by {user, layer}: a table, where a product would be a chain of adders
+    out.append("function automatic [20:0] kv_base(input [5:0] ul);    // {user, layer}")
+    out.append("    case (ul)")
+    for u in range(USERS):
+        for l in range(L):
+            out.append(f"        6'd{u * 8 + l}: kv_base = 21'd{w(kv_addr(lay, u, l)['k'])};")
+    out.append("        default: kv_base = 21'd0;")
+    out.append("    endcase")
+    out.append("endfunction")
     open(path, "w").write("\n".join(out) + "\n")
     # the fixed tables, as hex for $readmemh
     d = os.path.dirname(path)
