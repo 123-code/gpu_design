@@ -70,13 +70,19 @@ fuzzer) runs anywhere with iverilog + cargo; torch is only needed to re-run
    roughly 9x slower than necessary. Per-lane accumulators let lanes compute
    DIFFERENT neurons. The per-lane write path already works (`make sim-mlp`).
 
-2. **Command stream / layer overlays.** Now the near-term blocker, not a
-   someday: `mnist_cnn` is 179 of 256 kernel words, so the next layer or two
-   will not fit. The DMA already re-arms on `gpu_done` and BRAM survives
-   `gpu_reset`, so layer-at-a-time loading with activations persisting in memory
-   needs only a destination address in the DMA header. Load-only frames
-   (Dec 2026) have one, for both memories; what is left is splitting the kernel
-   in the compiler. Each layer then gets all 256 words.
+2. **Command stream / layer overlays.** Done for the code (Dec 2026): a model
+   whose kernel does not fit the 256-word instruction memory is split at layer
+   boundaries into segments (`NAME.hex`, then `NAME.seg1.hex`, ...) that the
+   host runs one after another (`send_kernel.py --seg`, `make run-mlp2`). Each
+   segment but the last ends by emitting its number from every block; the next
+   goes out as a run frame with no payload, so the data memories keep the
+   activations. `make fuzz-deep` checks 4-8 layer models, and
+   `graph_compiler --rom-words N` forces splits for testing. Each boundary costs
+   ~360 GPU cycles plus the UART time of the next segment. Still open: only the
+   code is swapped, so FMAC / `--tc` weights must all fit the 8 KB data memory
+   at once; loading each segment's weights before it runs, or letting the
+   on-chip RISC-V host step through the segments from global memory, would lift
+   that. A single layer (or the per-user conv loop) must still fit 256 words.
 
 3. **`cin>1` convolution.** Legalize rejects it today, which caps CNNs at one
    input channel — the reason `mnist_cnn` is conv(1->2) and not something real.
@@ -111,8 +117,10 @@ feature switches + `oss_build/build_board.sh` with a board subset that places
 and routes; optional SDRAM/link ports (`src/gpu_link.cst`); the host CPU on
 block RAM; `graph_compiler --tc`; pipelined issue (RUN); weight streaming
 (`SMV`, `graph_compiler --stream`), all 8 MB of global memory, 1 to 4 users
-per run, a second board subset around them, and a language model on the
-simulated chip (`make sim-llm`) (Dec 2026). Next:
+per run, and a second board subset around them (Dec 2026); kernels split
+into segments when they outgrow the instruction memory, users spread over both
+cores (Dec 2026, see docs/blackwell.md "Both cores"), and a language model on
+the simulated chip (`make sim-llm`). Next:
 
 1. **Flash the board subset and run it.** `PACK=1 bash oss_build/build_board.sh`
    (see docs/blackwell.md "Board fit" for its numbers and timing), then
@@ -131,15 +139,21 @@ simulated chip (`make sim-llm`) (Dec 2026). Next:
    element by element (norms, rotary rotation, softmax, SiLU, scaling). On a
    board that is 53 KB over the UART per word, 4.6 s. As kernels on the cores,
    only the words would cross.
-4. **Bigger tensor-core kernels.** --tc code is larger than FMAC code, so deep
-   models hit the 256-word ROM (fuzz rejects ~1 in 4). Fold the peeled first
-   MMA into the loop, and use the command-stream/overlay idea (above) to load
-   layers one at a time. `--stream` avoids this: all its Linear layers together
-   are 5 words.
+4. **Bigger tensor-core kernels.** --tc code is larger than FMAC code, which
+   put deep models past the 256-word ROM (fuzz rejected ~1 in 4); since Dec 2026
+   they run as segments (above). Folding the peeled first MMA into the loop
+   would still save words and segment launches. `--stream` code stays small:
+   all its Linear layers together are 5 words.
 5. **FP8/FP4 through the compiler.** The quantizer could emit e4m3/e2m1 codes
    for --tc; the hardware and reference model already support them.
 6. **Warp interleaving in RUN.** Issue from another ready warp instead of
    bubbling on a dependency or a taken branch, with a scoreboard.
+7. **One user over both cores.** The cores now split the users, which does
+   nothing for a single one. Splitting each layer's outputs instead needs the
+   halves exchanged before the next layer: a cluster launch, each core storing
+   its half into the peer's shared memory (DSMEM) and a CBAR, then copying it
+   into its data memory. Worth it for big layers; the exchange costs a few
+   hundred cycles per layer.
 
 Gotchas from this round:
 

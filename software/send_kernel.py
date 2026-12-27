@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Load an arbitrary kernel onto the GPU over UART, run it, read the reply.
 
-  python3 send_kernel.py <kernel.hex> [d0,d1,d2,...] [--load ADDR FILE]... [--read N] [--port DEV]
+  python3 send_kernel.py <kernel.hex> [d0,d1,d2,...] [--load ADDR FILE]... [--seg K.hex]... [--read N] [--port DEV]
 
 Streams the header-driven frame the current data_pipeline DMA expects (same
 protocol as test/tb_loadrun.sv):
@@ -16,6 +16,12 @@ as it needs:
 
     header : 511 (LE16) | data_size, bit 15 = global memory (LE16) | address (LE24)
     data   : raw payload bytes; nothing starts, and the next frame may follow
+
+--seg runs a kernel that graph_compiler split into segments (NAME.hex, then
+NAME.seg1.hex, ...): each segment but the last ends by emitting one byte, its
+number, from every block of the launch. The DMA ignores the UART while the GPU
+runs, so the next segment goes out only once those bytes are in, as a run frame
+with no payload: the data memories keep what the last segment left there.
 
 The DMA loads the program into instruction RAM and the data into memory, then
 starts the GPU. Each core emits whatever the kernel frames (the demo convention
@@ -85,6 +91,7 @@ def main():
     to_global = False # optional: payload goes to global memory (SDRAM), not data memory
     cluster = False   # optional: cluster launch (blocks 2k, 2k+1 co-scheduled as pairs)
     loads = []        # optional: (global byte address, file) to send before the launch
+    segs = []         # optional: further segments of a split kernel, run in turn
     # pull options
     rest = []
     i = 0
@@ -105,11 +112,13 @@ def main():
             cluster = True; i += 1
         elif args[i] == "--load":
             loads.append((int(args[i + 1], 0), args[i + 2])); i += 3
+        elif args[i] == "--seg":
+            segs.append(args[i + 1]); i += 2
         else:
             rest.append(args[i]); i += 1
 
     if not rest:
-        print("usage: send_kernel.py <kernel.hex> [d0,d1,...] [--data-hex F] [--pad N] [--grid N] [--global] [--cluster] [--load ADDR FILE]... [--read N] [--port DEV]")
+        print("usage: send_kernel.py <kernel.hex> [d0,d1,...] [--data-hex F] [--pad N] [--grid N] [--global] [--cluster] [--load ADDR FILE]... [--seg K.hex]... [--read N] [--port DEV]")
         sys.exit(2)
 
     kernel = rest[0]
@@ -128,6 +137,10 @@ def main():
 
     print(f"kernel {os.path.basename(kernel)}: {len(prog)} words, {len(data)} data bytes "
           f"-> {len(frame)} frame bytes on {port}")
+    seg_progs = [load_hex(f) for f in segs]
+    for f, p in zip(segs, seg_progs):
+        print(f"  then {os.path.basename(f)}: {len(p)} words")
+    blocks = grid or 2                               # gridDim 0 = one block per core
 
     fd = os.open(port, os.O_RDWR | os.O_NOCTTY)
     attr = termios.tcgetattr(fd); attr[0] = 0; attr[1] = 0; attr[3] = 0
@@ -137,16 +150,30 @@ def main():
     fcntl.ioctl(fd, IOSS, struct.pack('I', BAUD))
     termios.tcflush(fd, termios.TCIOFLUSH)
 
-    for j in range(0, len(frame), 64):              # no host flow control; FPGA RX always ready
-        os.write(fd, frame[j:j + 64]); time.sleep(0.002)
+    def send(frame):
+        for j in range(0, len(frame), 64):          # no host flow control; FPGA RX always ready
+            os.write(fd, frame[j:j + 64]); time.sleep(0.002)
 
-    buf = b""; end = time.time() + 5
-    while time.time() < end and len(buf) < read_n:
-        r, _, _ = select.select([fd], [], [], 0.5)
-        if r:
-            d = os.read(fd, read_n)
-            if d:
-                buf += d; end = time.time() + 0.5   # extend a bit after each chunk
+    def read(n, wait):
+        buf = b""; end = time.time() + wait
+        while time.time() < end and len(buf) < n:
+            r, _, _ = select.select([fd], [], [], 0.5)
+            if r:
+                d = os.read(fd, n - len(buf))
+                if d:
+                    buf += d; end = time.time() + 0.5   # extend a bit after each chunk
+        return buf
+
+    send(frame)
+    for k, p in enumerate(seg_progs):
+        marks = read(blocks, 10)
+        if marks != bytes([k] * blocks):
+            print(f"segment {k} ended with {marks.hex(' ') or 'nothing'}, expected {blocks} x {k:02x}: stopping")
+            os.close(fd)
+            sys.exit(1)
+        send(run_frame(p, b"", grid, False, cluster))
+
+    buf = read(read_n, 5)
     os.close(fd)
 
     print(f"reply ({len(buf)} bytes): " + " ".join(f"{b:02x}" for b in buf))
