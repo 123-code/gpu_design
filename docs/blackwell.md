@@ -54,12 +54,18 @@ This is what an SM's CTA scheduler does, at a scale of two SMs.
   (`WINDOW = 8` blocks past the oldest unfinished one) records them until the
   blocks before them are done. Issue is in order, so the oldest unfinished
   block is always running and this cannot deadlock.
+- **The next header changes nothing until its launch.** The dispatcher takes
+  gridDim during the reset before a run. It used to follow the header itself,
+  so a launch with more blocks than the one before it started some of them
+  while its program was still arriving.
 
 `make sim-grid` launches 9 blocks of `software/grid_kernel.asm`. Low blocks
 are deliberately the slow ones, so one core sits on block 0 while the other
 works through later blocks, some of which finish first. The test checks every
 block's result, that the reply is in blockIdx order, that each block was
-issued exactly once, and that both cores got work (4 and 5 blocks).
+issued exactly once, and that both cores got work (3 and 6 blocks). Then it
+launches 1 block, sends a load frame and launches 9 blocks again, and no core
+may start anything in between.
 
 ---
 
@@ -689,13 +695,13 @@ Any other configuration is a list of `chparam` settings for `top`, e.g.
 
 | yosys 0.71, nextpnr-himbaechel 0.11, placed and routed | default | streaming | available |
 |---|---|---|---|
-| LUT4 | 15,458 (74%) | 14,234 (68%) | 20,736 |
-| ALU | 2,418 (15%) | 2,200 (14%) | 15,552 |
-| DFF | 6,118 (39%) | 7,349 (47%) | 15,552 |
+| LUT4 | 15,483 (74%) | 14,151 (68%) | 20,736 |
+| ALU | 2,420 (15%) | 2,204 (14%) | 15,552 |
+| DFF | 6,125 (39%) | 7,356 (47%) | 15,552 |
 | BSRAM | 13 (28%) | 16 (34%) | 46 |
 | RAM16SDP4 | 112 (17%) | 336 (51%) | 648 |
 | MULT18X18 / MULT9X9 | 8 / 28 | 4 / 52 | 48 / 96 |
-| sys_clk Fmax, 54 MHz needed | 108.75 MHz | 113.68 MHz | |
+| sys_clk Fmax, 54 MHz needed | 113.15 MHz | 101.93 MHz | |
 
 Both make timing inside the chip with room to spare. nextpnr does not check
 the paths to the SDRAM's own pins. Reads are the tight ones: the clock's way

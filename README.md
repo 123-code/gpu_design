@@ -148,7 +148,7 @@ A B200 has ~148 SMs and 192 GB of HBM3e. None of that scale fits on a $30 FPGA. 
 - **The compiler uses the tensor core.** `graph_compiler --tc` lowers every Linear to TMA + MMA + TLDQ: the trained MLP runs 34x faster, bit-identical.
 - **Weight streaming.** Not from Blackwell. Weights go straight from the SDRAM into 32 multipliers, and up to four users share every read. The trained MLP classifies four digits in 1,772 cycles, where one tensor core takes 25,648. `graph_compiler --stream`; [how it works](docs/blackwell.md#weight-streaming).
 
-All of it is simulated and self-checking (`make regress`). It does not all fit on the chip at once, so `oss_build/build_board.sh` builds one of two subsets: the tensor core, TMA, shared memory and clusters on 2 cores x 4 lanes, or global memory and weight streaming on 2 cores x 2 lanes. Both place, route and make timing: 74% and 68% of the LUTs, 108 and 113 MHz where the design needs 54 ([board fit](docs/blackwell.md#board-fit)). None of it has run on hardware yet.
+All of it is simulated and self-checking (`make regress`). It does not all fit on the chip at once, so `oss_build/build_board.sh` builds one of two subsets: the tensor core, TMA, shared memory and clusters on 2 cores x 4 lanes, or global memory and weight streaming on 2 cores x 2 lanes. Both place, route and make timing: 74% and 68% of the LUTs, 113 and 101 MHz where the design needs 54 ([board fit](docs/blackwell.md#board-fit)). None of it has run on hardware yet.
 
 ## Instruction set
 

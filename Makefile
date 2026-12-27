@@ -235,7 +235,7 @@ clean:
 
 # ---- Blackwell-style features (see docs/blackwell.md) ----
 # Each target assembles its kernel, then runs a self-checking testbench.
-sim-grid:       ## Grid scheduling: 9 blocks over 2 cores, reply in blockIdx order
+sim-grid:       ## Grid scheduling: 9 blocks over 2 cores, reply in blockIdx order, nothing runs between launches
 	cd software && cargo run --quiet -- grid_kernel.asm grid_kernel.hex > /dev/null
 	$(IVERILOG) -g2012 -s tb -o sim_grid test/tb_grid.sv src/*.sv
 	$(VVP) sim_grid

@@ -51,7 +51,11 @@ module dispatcher #(
 
     output wire       done               // every block of the grid finished
 );
-    wire [7:0] total = (grid_dim == 8'd0) ? 8'd2 : grid_dim;
+    // Blocks of this launch, taken during its reset and kept until the next.
+    // grid_dim itself follows the header of whatever frame arrives next, long
+    // before that frame launches anything. A finished run that listened to it
+    // would wake up and run blocks nobody launched.
+    reg [7:0]        total;
 
     reg [7:0]        next_block;         // next blockIdx to hand out
     reg [WINDOW-1:0] fin;                // fin[k]: block emit_block+k finished
@@ -84,6 +88,7 @@ module dispatcher #(
 
     always @(posedge clk) begin
         if (reset) begin
+            total         <= (grid_dim == 8'd0) ? 8'd2 : grid_dim;
             next_block    <= 8'd0;
             emit_block    <= 8'd0;
             fin           <= '0;
