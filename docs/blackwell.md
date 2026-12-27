@@ -57,7 +57,8 @@ This is what an SM's CTA scheduler does, at a scale of two SMs.
 - **The next header changes nothing until its launch.** The dispatcher takes
   gridDim during the reset before a run. It used to follow the header itself,
   so a launch with more blocks than the one before it started some of them
-  while its program was still arriving.
+  while its program was still arriving. The [language
+  model](#a-language-model-on-the-simulated-chip) found that.
 
 `make sim-grid` launches 9 blocks of `software/grid_kernel.asm`. Low blocks
 are deliberately the slow ones, so one core sits on block 0 while the other
@@ -674,6 +675,70 @@ What it does not do:
   with 1 to 4 users and weights at the int4 limits. Of seeds 1-400, 391 match
   bit for bit and the compiler rejects 9 (over 256 instruction words).
   `fuzz_mlc.py --verilator` does a hundred in half a minute.
+
+---
+
+## A language model on the simulated chip
+
+`make sim-llm` lets stories15M write on the RTL. It is a small Llama trained
+on children's stories, from Andrej Karpathy's llama2.c: 15.2 million weights,
+6 layers, 6 heads. The first run downloads it (56 MB) and fits it to the chip.
+With one user the words appear as the chip finds them, one every second or two:
+
+> Once upon a time, there was a little girl named Lily. She loved to play
+> outside in the sunshine. One day, she saw a big, yellow sunflower in the
+> garden. It was so pretty! She wanted to touch it, but her mommy said it was
+> too high up.
+
+| Runs on the chip (`SMV`) | Runs on the host (`software/llm.py`) |
+|---|---|
+| all feed-forward and attention matrices, the word scores | word embeddings, RMSNorm, SiLU, residual sums, scaling to and from 8 bits |
+| attention itself: every score and every weighted sum | the rotary rotation, softmax, picking the next word |
+
+The chip's part is about 98% of the multiplications. Attention needed no new
+hardware: the key/value cache lives in global memory, and the engine reads it
+as if it were weights. For the scores the keys are the matrix, for the sums
+the values are.
+
+The configuration is the streaming board's, with all 8 MB of SDRAM. The model
+continues from the chip's answers, and after every launch all of both data
+memories is compared with a bit-exact reference.
+
+| Stories of up to 200 words, launch to done | 1 user | 4 users |
+|---|---|---|
+| cycles for one more word, for every user | 1,316,551 | 1,646,385 |
+| of which attention over the cache | 8% | 26% |
+| words per second at 54 MHz, all users together | 41 | 131 |
+
+The weights are shared between users, the caches are not. Four users take 1.25
+times the cycles of one, so together they get 3.2 times the words. Attention's
+part grows with the length of the text.
+
+**Fitting 8 MB.** Weights are int4, rounded so that later weights make up for
+the error of earlier ones (GPTQ). Of the 32,000 words in the table, 23,100
+have nearly the same row, as if training never touched them. Together they get
+0.001% of the probability, so they are left out. The 3,584 likeliest words
+keep int8 rows, which helps more than spending that memory on the layers.
+Weights then take 4.78 MB, and the caches of four users 3.54 MB, for the
+model's full 256 positions. On 1,536 words of new text the chip's integers
+pick the original's likeliest word 85.6% of the time, and perplexity goes from
+3.06 to 3.34 (`llm.py --eval`). A story starts like the original's and then
+takes its own turn, no less coherent.
+
+"Word" here is a token: a word, a piece of one, or a punctuation mark.
+
+What this does not show:
+
+- **The host's share is not in the cycles**, and its data goes straight into
+  the simulated memories. A board could not work this way: 53 KB per word is
+  4.6 s on the 115,200 baud link, for 0.02 s of computing. The element-by-element
+  work has to move onto the cores first.
+- **Nothing ran on hardware.** The tokens/s are simulated cycles at the
+  board's clock.
+- **Size.** 15 million weights is what fits in this SDRAM. The model tells
+  stories and nothing else.
+
+`make regress` leaves this out, because of the download.
 
 ---
 

@@ -111,7 +111,8 @@ feature switches + `oss_build/build_board.sh` with a board subset that places
 and routes; optional SDRAM/link ports (`src/gpu_link.cst`); the host CPU on
 block RAM; `graph_compiler --tc`; pipelined issue (RUN); weight streaming
 (`SMV`, `graph_compiler --stream`), all 8 MB of global memory, 1 to 4 users
-per run, and a second board subset around them (Dec 2026). Next:
+per run, a second board subset around them, and a language model on the
+simulated chip (`make sim-llm`) (Dec 2026). Next:
 
 1. **Flash the board subset and run it.** `PACK=1 bash oss_build/build_board.sh`
    (see docs/blackwell.md "Board fit" for its numbers and timing), then
@@ -125,14 +126,19 @@ per run, and a second board subset around them (Dec 2026). Next:
    time and the data's way back. If the board reads wrong words where the
    simulation is right, start here: drive `O_sdram_clk` from the system PLL's
    unused `CLKOUTP`, whose phase can be set (`PSDA_SEL`).
-3. **Bigger tensor-core kernels.** --tc code is larger than FMAC code, so deep
+3. **The language model without a host in the loop.** `make sim-llm` writes
+   stories on the simulated chip, but a host program does the steps that work
+   element by element (norms, rotary rotation, softmax, SiLU, scaling). On a
+   board that is 53 KB over the UART per word, 4.6 s. As kernels on the cores,
+   only the words would cross.
+4. **Bigger tensor-core kernels.** --tc code is larger than FMAC code, so deep
    models hit the 256-word ROM (fuzz rejects ~1 in 4). Fold the peeled first
    MMA into the loop, and use the command-stream/overlay idea (above) to load
    layers one at a time. `--stream` avoids this: all its Linear layers together
    are 5 words.
-4. **FP8/FP4 through the compiler.** The quantizer could emit e4m3/e2m1 codes
+5. **FP8/FP4 through the compiler.** The quantizer could emit e4m3/e2m1 codes
    for --tc; the hardware and reference model already support them.
-5. **Warp interleaving in RUN.** Issue from another ready warp instead of
+6. **Warp interleaving in RUN.** Issue from another ready warp instead of
    bubbling on a dependency or a taken branch, with a scoreboard.
 
 Gotchas from this round:

@@ -147,6 +147,7 @@ A B200 has ~148 SMs and 192 GB of HBM3e. None of that scale fits on a $30 FPGA. 
 
 - **The compiler uses the tensor core.** `graph_compiler --tc` lowers every Linear to TMA + MMA + TLDQ: the trained MLP runs 34x faster, bit-identical.
 - **Weight streaming.** Not from Blackwell. Weights go straight from the SDRAM into 32 multipliers, and up to four users share every read. The trained MLP classifies four digits in 1,772 cycles, where one tensor core takes 25,648. `graph_compiler --stream`; [how it works](docs/blackwell.md#weight-streaming).
+- **A language model.** stories15M, a 15-million-weight Llama, writes children's stories on the simulated chip. Every matrix product runs on the RTL, attention's included; a host program does the element-by-element rest. `make sim-llm`; [what runs where](docs/blackwell.md#a-language-model-on-the-simulated-chip).
 
 All of it is simulated and self-checking (`make regress`). It does not all fit on the chip at once, so `oss_build/build_board.sh` builds one of two subsets: the tensor core, TMA, shared memory and clusters on 2 cores x 4 lanes, or global memory and weight streaming on 2 cores x 2 lanes. Both place, route and make timing: 74% and 68% of the LUTs, 113 and 101 MHz where the design needs 54 ([board fit](docs/blackwell.md#board-fit)). None of it has run on hardware yet.
 
@@ -236,7 +237,7 @@ make sim-raycast        # two raycaster frames, every column against the referen
 
 Each one is the smallest proof that one piece of the machine works: divergence, warp ids, the MAC path, the compiler.
 
-The Blackwell features each have their own target too (`sim-grid`, `sim-smem`, `sim-mma-all`, `sim-tma`, `sim-sdram`, `sim-global`, `sim-cluster`, `sim-cpi`, `sim-drain`, `sim-host`, `sim-link`, `sim-l1`, `sim-wide`, `sim-stream`, `sim-users`; see [docs/blackwell.md](docs/blackwell.md)). Two targets run everything:
+The Blackwell features each have their own target too (`sim-grid`, `sim-smem`, `sim-mma-all`, `sim-tma`, `sim-sdram`, `sim-global`, `sim-cluster`, `sim-cpi`, `sim-drain`, `sim-host`, `sim-link`, `sim-l1`, `sim-wide`, `sim-stream`, `sim-users`; see [docs/blackwell.md](docs/blackwell.md)). `make sim-llm` has the chip write a story; it needs Verilator, numpy and a 56 MB download, so it is not part of the regression. Two targets run everything else:
 
 ```bash
 make regress        # every fast self-checking testbench, a few minutes

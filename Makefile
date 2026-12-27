@@ -6,7 +6,7 @@ IVERILOG  ?= iverilog
 VVP       ?= vvp
 VERILATOR ?= verilator
 
-.PHONY: regress regress-full fuzz-tc fuzz-stream sim-mlc sim-users sim-subset sim-grid sim-smem sim-mma sim-mma-all sim-tma sim-sdram sim-global sim-cluster sim-cpi sim-drain sim-host sim-link sim-stream sim-l1 sim-wide mlc sim-mlp2 run-mlp2 run-users drill drill-peek sim sim-vl sim-loadrun sim-divergence sim-divmerge sim-warps sim-mac32 sim-mlp build build-oss build-oss-max flash flash-oss flash-oss-max flash-persist bench asm demo record clean run-jpp sim-nn sim-mnist-jpp sim-jpp-features sim-mnist-jpp-full run-mnist-jpp sim-raycast run-raycast sim-hdmi build-oss-hdmi flash-oss-hdmi
+.PHONY: regress regress-full fuzz-tc fuzz-stream sim-mlc sim-users sim-subset sim-grid sim-smem sim-mma sim-mma-all sim-tma sim-sdram sim-global sim-cluster sim-cpi sim-drain sim-host sim-link sim-stream sim-l1 sim-wide sim-llm mlc sim-mlp2 run-mlp2 run-users drill drill-peek sim sim-vl sim-loadrun sim-divergence sim-divmerge sim-warps sim-mac32 sim-mlp build build-oss build-oss-max flash flash-oss flash-oss-max flash-persist bench asm demo record clean run-jpp sim-nn sim-mnist-jpp sim-jpp-features sim-mnist-jpp-full run-mnist-jpp sim-raycast run-raycast sim-hdmi build-oss-hdmi flash-oss-hdmi
 
 # Regression: every self-checking testbench that runs in a few seconds.
 # regress-full adds the minute-scale end-to-end sims and a short fuzz.
@@ -281,6 +281,9 @@ sim-stream:     ## Weight-streaming engine + SDRAM controller: random commands, 
 	$(IVERILOG) -g2012 -s tb -o sim_stream test/tb_stream.sv test/sdram_model.sv src/sdram_ctrl.sv \
 	  src/mem_arb.sv src/stream_engine.sv src/main_memory.sv
 	$(VVP) sim_stream +N=24
+
+sim-llm:        ## A real language model writes stories on the simulated chip (needs Verilator, numpy and, once, a 56 MB download). Usage: make sim-llm LLM="--users 1 --tokens 60"
+	cd software && python3 llm.py $(LLM)
 
 sim-l1:         ## The L1 cache alone: random loads and stores over pages that collide in every set
 	$(IVERILOG) -g2012 -s tb -o sim_l1 test/tb_l1.sv src/l1_cache.sv
