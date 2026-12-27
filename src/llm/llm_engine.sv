@@ -1,0 +1,1538 @@
+`default_nettype none
+`timescale 1ns/1ns
+
+// ============================================================================
+// The decode engine: stories15M for 8 users in step, every operation on chip.
+//
+// software/llm_int.py is its specification (Engine, the step model): this
+// computes the same integers. It reads only the SDRAM image (weights, gains,
+// tables, prompts) and its own caches, and puts out one word per user per
+// position. Nothing else runs: no host, no cores.
+//
+// One position: the 8 users' input words -> embedding -> 6 layers of
+//   norm, q k v (rotary, Hadamard, 4-bit cache), attention over the cache,
+//   wo + residual, norm, w1/w3, SiLU, w2 + residual
+// -> norm -> 7,000 word scores -> each user's likeliest word (or its prompt's).
+//
+// Where the time goes: reading the SDRAM, one 32-bit word a cycle. Each
+// weight word feeds 8 users x 8 lanes of multipliers in the cycle it arrives,
+// so a weight is read once per position for all users; the caches are read
+// once per user. Everything else (norms, rotations, softmax, ...) works on
+// one matrix row's outputs while the next row streams in, or in short passes
+// between streams.
+//
+// Units, each a section below:
+//   SR  stream router: words from the SDRAM to where they go
+//   DP  datapath: 8 users x 8 lanes (matrices), or 1 user (scores, values)
+//   PP  post-processor: a matrix row's 8 outputs, one user a cycle
+//   HJ  head job: per head, the Hadamard rotation and the 4-bit packing
+//   AU  attention: scores, softmax, the weighted sum of values, per user
+//   NU  norm: RMSNorm of the residual to 8-bit inputs
+//   EU  embedding: the input words' rows to the residual
+//   KW  cache writer: this position's keys and values to the SDRAM
+//   SQ  sequencer: the program of one position
+// ============================================================================
+module llm_engine (
+    input  wire        clk,
+    input  wire        reset,
+    input  wire        start,            // pulse: run nsteps positions
+    input  wire [7:0]  nsteps,
+    output reg         running,
+
+    // llm_sdram.sv
+    input  wire        sd_busy,
+    output reg         rd_go,
+    output reg  [20:0] rd_addr,
+    output reg  [18:0] rd_len,
+    input  wire        rd_valid,
+    input  wire [31:0] rd_data,
+    output reg         wr_go,
+    output reg  [20:0] wr_addr,
+    output reg  [18:0] wr_len,
+    input  wire        wr_next,
+    output wire [31:0] wr_data,
+    output wire [3:0]  wr_be,
+
+    // each user's word for the next position, as it is chosen
+    output reg         tok_valid,
+    output reg  [2:0]  tok_user,
+    output reg  [12:0] tok_row,
+    output reg  [7:0]  tok_pos,
+
+    // checkpoints, for the testbench to compare memories with the model
+    output reg         ckpt,
+    output reg  [7:0]  ckpt_id,
+    output reg  [7:0]  ckpt_pos
+);
+`include "llm_layout.svh"
+    localparam U = 8, D = 288, F = 768, H = 6, COMMON = 3584, VOCAB = 7000;
+    localparam integer XLIM = (1 << 17) - 1, QK_LIM = (1 << 12) - 1, H_LIM = (1 << 17) - 1;
+    localparam integer DIFF_LIM = (1 << 17) - 1;
+    genvar gu, gq;
+
+    // ------------------------------------------------------------------
+    // fixed tables
+    // ------------------------------------------------------------------
+    reg [16:0] rsqrt_rom [0:255];
+    reg [15:0] silu_rom  [0:1023];
+    initial begin
+        $readmemh("src/llm/llm_rsqrt.hex", rsqrt_rom);
+        $readmemh("src/llm/llm_silu.hex", silu_rom);
+    end
+    function automatic [10:0] exp2_tab(input [4:0] k);
+        case (k)
+            0: exp2_tab = 2040;  1: exp2_tab = 1996;  2: exp2_tab = 1954;  3: exp2_tab = 1912;
+            4: exp2_tab = 1871;  5: exp2_tab = 1831;  6: exp2_tab = 1791;  7: exp2_tab = 1753;
+            8: exp2_tab = 1715;  9: exp2_tab = 1679; 10: exp2_tab = 1643; 11: exp2_tab = 1608;
+           12: exp2_tab = 1573; 13: exp2_tab = 1539; 14: exp2_tab = 1506; 15: exp2_tab = 1474;
+           16: exp2_tab = 1442; 17: exp2_tab = 1412; 18: exp2_tab = 1381; 19: exp2_tab = 1352;
+           20: exp2_tab = 1323; 21: exp2_tab = 1294; 22: exp2_tab = 1267; 23: exp2_tab = 1240;
+           24: exp2_tab = 1213; 25: exp2_tab = 1187; 26: exp2_tab = 1162; 27: exp2_tab = 1137;
+           28: exp2_tab = 1112; 29: exp2_tab = 1088; 30: exp2_tab = 1065; default: exp2_tab = 1042;
+        endcase
+    endfunction
+    function automatic [12:0] recip_tab(input [3:0] k);          // 2^16 / (16 + k)
+        case (k)
+            0: recip_tab = 4096;  1: recip_tab = 3855;  2: recip_tab = 3641;  3: recip_tab = 3449;
+            4: recip_tab = 3277;  5: recip_tab = 3121;  6: recip_tab = 2979;  7: recip_tab = 2849;
+            8: recip_tab = 2731;  9: recip_tab = 2621; 10: recip_tab = 2521; 11: recip_tab = 2427;
+           12: recip_tab = 2341; 13: recip_tab = 2260; 14: recip_tab = 2185; default: recip_tab = 2114;
+        endcase
+    endfunction
+    // H12 (Paley): bit a of row i is set where the entry is +1
+    function automatic [11:0] h12_row(input [3:0] r);
+        case (r)
+            0: h12_row = 12'b111111111111;  1: h12_row = 12'b010001110110;  2: h12_row = 12'b100011101100;
+            3: h12_row = 12'b000111011010;  4: h12_row = 12'b001110110100;  5: h12_row = 12'b011101101000;
+            6: h12_row = 12'b111011010000;  7: h12_row = 12'b110110100010;  8: h12_row = 12'b101101000110;
+            9: h12_row = 12'b011010001110; 10: h12_row = 12'b110100011100; default: h12_row = 12'b101000111010;
+        endcase
+    endfunction
+    localparam NDSP = 6;                 // users 0..NDSP-1 multiply in DSP blocks, the rest in LUTs
+    // Clips by the bits above the limit, not by comparator chains: to +-(2^k - 1), and to [-2^k, 2^k - 1]
+    function automatic signed [47:0] clip_sym(input signed [47:0] v, input integer k);
+        reg hi_any, hi_all, lo_any;
+        integer b;
+        begin
+            hi_any = 1'b0; hi_all = 1'b1; lo_any = 1'b0;
+            for (b = 0; b < 47; b = b + 1)
+                if (b >= k) begin hi_any = hi_any | v[b]; hi_all = hi_all & v[b]; end
+                else lo_any = lo_any | v[b];
+            if (!v[47] && hi_any) clip_sym = (48'sd1 <<< k) - 48'sd1;
+            else if (v[47] && (!hi_all || !lo_any)) clip_sym = 48'sd1 - (48'sd1 <<< k);
+            else clip_sym = v;
+        end
+    endfunction
+    function automatic signed [47:0] sat_tc(input signed [47:0] v, input integer k);
+        reg hi_any, hi_all;
+        integer b;
+        begin
+            hi_any = 1'b0; hi_all = 1'b1;
+            for (b = 0; b < 47; b = b + 1) if (b >= k) begin hi_any = hi_any | v[b]; hi_all = hi_all & v[b]; end
+            if (!v[47] && hi_any) sat_tc = (48'sd1 <<< k) - 48'sd1;
+            else if (v[47] && !hi_all) sat_tc = -(48'sd1 <<< k);
+            else sat_tc = v;
+        end
+    endfunction
+    // x * k for a constant k, as shifts and adds: address arithmetic takes no DSP block
+    function automatic [20:0] mulk(input [20:0] x, input [20:0] k);
+        integer b;
+        begin
+            mulk = 0;
+            for (b = 0; b < 21; b = b + 1) if (k[b]) mulk = mulk + (x << b);
+        end
+    endfunction
+
+    // Rounding is the spec's rshift: v / 2^s rounded half up, done as a shift by s - 1,
+    // plus 1, and a shift by 1. The shifts below have the widths and ranges their
+    // operands have (llm_int.py checks the ranges); none is a general 48-bit shifter.
+
+    // ------------------------------------------------------------------
+    // memories. In none of them is a word read in the cycle it is written
+    // (double buffers, and passes that follow each other), so no_rw_check:
+    // the block RAMs need no bypass logic for that.
+    // ------------------------------------------------------------------
+    // XB: the inputs of the next matrix, per user: entry w = inputs 8w..8w+7.
+    // Region 0 (entries 0..35) for D inputs, region 1 (128..223) for w2's F.
+    // One write port for all users, written a byte (or 4) at a time.
+    reg  [7:0]  xb_raddr;
+    wire [63:0] xb_q [0:U-1];
+    reg  [U-1:0] xb_we;
+    reg  [7:0]  xb_waddr;
+    reg  [7:0]  xb_be;
+    reg  [63:0] xb_wdata;
+    generate for (gu = 0; gu < U; gu = gu + 1) begin : xbm
+        (* no_rw_check *) reg [63:0] mem [0:255];
+        reg [63:0] q;
+        always @(posedge clk) begin
+            for (int k = 0; k < 8; k = k + 1)
+                if (xb_we[gu] && xb_be[k]) mem[xb_waddr][8 * k +: 8] <= xb_wdata[8 * k +: 8];
+            q <= mem[xb_raddr];
+        end
+        assign xb_q[gu] = q;
+    end endgenerate
+
+    // RES: the residual, entry u*36 + w = 8 values of 18 bits, written a value at a time
+    (* no_rw_check *) reg [143:0] res_mem [0:287];
+    reg [8:0]   res_raddr, res_waddr;
+    reg         res_we;
+    reg [2:0]   res_lane;
+    reg [17:0]  res_wval;
+    reg [143:0] res_q;
+    always @(posedge clk) begin
+        for (int k = 0; k < 8; k = k + 1)
+            if (res_we && res_lane == k) res_mem[res_waddr][18 * k +: 18] <= res_wval;
+        res_q <= res_mem[res_raddr];
+    end
+
+    // QB: the queries (8 bits), entry u*36 + j, written a byte at a time
+    (* no_rw_check *) reg [63:0] qb_mem [0:287];
+    reg [8:0]  qb_raddr, qb_waddr;
+    reg        qb_we;
+    reg [2:0]  qb_byte;
+    reg [7:0]  qb_wval;
+    reg [63:0] qb_q;
+    always @(posedge clk) begin
+        for (int k = 0; k < 8; k = k + 1)
+            if (qb_we && qb_byte == k) qb_mem[qb_waddr][8 * k +: 8] <= qb_wval;
+        qb_q <= qb_mem[qb_raddr];
+    end
+
+    // KVW: this position's cache rows, per user at u*128: keys (words 0..35), values
+    // (36..71), and the 12 scale bytes (72..74: keys' heads 0..5, then values' 0..5)
+    (* no_rw_check *) reg [31:0] kvw_mem [0:1023];
+    reg [9:0]  kvw_raddr, kvw_waddr;
+    reg        kvw_we;
+    reg [3:0]  kvw_be;
+    reg [31:0] kvw_wdata, kvw_q;
+    always @(posedge clk) begin
+        for (int k = 0; k < 4; k = k + 1)
+            if (kvw_we && kvw_be[k]) kvw_mem[kvw_waddr][8 * k +: 8] <= kvw_wdata[8 * k +: 8];
+        kvw_q <= kvw_mem[kvw_raddr];
+    end
+
+    // MS: row multipliers, 4 a word; two chunks' worth (by chunk parity)
+    (* no_rw_check *) reg [31:0] ms_mem [0:511];
+    reg [8:0]  ms_raddr, ms_waddr;
+    reg        ms_we;
+    reg [31:0] ms_wdata, ms_q;
+    always @(posedge clk) begin
+        if (ms_we) ms_mem[ms_waddr] <= ms_wdata;
+        ms_q <= ms_mem[ms_raddr];
+    end
+
+    // CKA, CKB: two blocks read at one address. Words 0..143: the keys' channel gains
+    // in A, the queries' in B (2 a word). Words 256..327: a norm's (or the embedding's)
+    // gains, 4 a pair: gains 4c..4c+3 are {B, A}[256 + c].
+    (* no_rw_check *) reg [31:0] cka_mem [0:511];
+    (* no_rw_check *) reg [31:0] ckb_mem [0:511];
+    reg [8:0]  ckq_raddr, ckq_waddr;
+    reg        cka_we, ckb_we;
+    reg [31:0] ckq_wdata, cka_q, ckb_q;
+    always @(posedge clk) begin
+        if (cka_we) cka_mem[ckq_waddr] <= ckq_wdata;
+        if (ckb_we) ckb_mem[ckq_waddr] <= ckq_wdata;
+        cka_q <= cka_mem[ckq_raddr];
+        ckb_q <= ckb_mem[ckq_raddr];
+    end
+    wire [63:0] g_q = {ckb_q, cka_q};
+
+    reg [23:0] rot [0:23];               // this position's rotation per pair: {sin, cos}, 12 bits, 1024 = 1
+
+    // SCB: per position of the user being attended, the 6 heads' scores (28 bits) and
+    // their values' scale bytes (which come with the keys). In the values' and the
+    // output pass, words 0..35 are VACC: the weighted sum of values, 8 channels of 24 bits.
+    (* no_rw_check *) reg [215:0] scb_mem [0:255];
+    reg  [7:0]   scb_raddr;
+    reg  [215:0] scb_q;
+    reg          scb_we;
+    reg  [7:0]   scb_waddr;
+    reg  [215:0] scb_wdata;
+    always @(posedge clk) begin
+        if (scb_we) scb_mem[scb_waddr] <= scb_wdata;
+        scb_q <= scb_mem[scb_raddr];
+    end
+
+    // A2B: per position, the 6 heads' value weights (8 bits)
+    (* no_rw_check *) reg [47:0] a2b_mem [0:255];
+    reg [7:0]  a2b_raddr, a2b_waddr;
+    reg        a2b_we;
+    reg [47:0] a2b_wdata, a2b_q;
+    always @(posedge clk) begin
+        if (a2b_we) a2b_mem[a2b_waddr] <= a2b_wdata;
+        a2b_q <= a2b_mem[a2b_raddr];
+    end
+
+    // TB: per head and user, the 12 groups of 4 after H4 (two heads' worth)
+    (* no_rw_check *) reg [63:0] tb_mem [0:255];           // buffer 1 at 128
+    reg [7:0]  tb_raddr, tb_waddr;
+    reg        tb_we;
+    reg [63:0] tb_wdata, tb_q;
+    always @(posedge clk) begin
+        if (tb_we) tb_mem[tb_waddr] <= tb_wdata;
+        tb_q <= tb_mem[tb_raddr];
+    end
+
+    // VHB: per head and user, the 48 values as they come out of the matrix (two heads' worth)
+    (* no_rw_check *) reg [15:0] vhb_mem [0:1023];         // buffer 1 at 512
+    reg [9:0]  vhb_raddr, vhb_waddr;
+    reg        vhb_we;
+    reg [15:0] vhb_wdata, vhb_q;
+    always @(posedge clk) begin
+        if (vhb_we) vhb_mem[vhb_waddr] <= vhb_wdata;
+        vhb_q <= vhb_mem[vhb_raddr];
+    end
+
+    // KHB: one user's 48 keys after the gain, for the two passes of the 4-bit packing
+    (* no_rw_check *) reg [15:0] khb_mem [0:47];
+    reg [5:0]  khb_raddr, khb_waddr;
+    reg        khb_we;
+    reg [15:0] khb_wdata, khb_q;
+    always @(posedge clk) begin
+        if (khb_we) khb_mem[khb_waddr] <= khb_wdata;
+        khb_q <= khb_mem[khb_raddr];
+    end
+
+    // EBUF: one input word's row (72 words of int8, 4 a word; or 36 of int4)
+    (* no_rw_check *) reg [31:0] ebuf_mem [0:71];
+    reg [6:0]  ebuf_raddr, ebuf_waddr;
+    reg        ebuf_we;
+    reg [31:0] ebuf_wdata, ebuf_q;
+    always @(posedge clk) begin
+        if (ebuf_we) ebuf_mem[ebuf_waddr] <= ebuf_wdata;
+        ebuf_q <= ebuf_mem[ebuf_raddr];
+    end
+
+    // ------------------------------------------------------------------
+    // state shared by the units
+    // ------------------------------------------------------------------
+    reg [7:0]  pos, steps;
+    reg [2:0]  layer;
+    reg [20:0] lbase;                    // this layer's block
+    reg [12:0] tok [0:U-1];              // each user's word (row) at this position
+    reg [8:0]  plen [0:U-1];
+    // per user, in LUT RAM: the residual's sum of squares (for the next norm); the best score and its word
+    reg [43:0] ss [0:U-1];
+    reg signed [31:0] best [0:U-1];
+    reg [12:0] arg [0:U-1];
+    // the layer's header (bytes)
+    reg [7:0] shk, shv, shq, shwo, shg, shw, shw2, n1s2, n2s2;
+    reg signed [7:0] EK, EV;
+    reg [7:0] n3s2, shc, shr, shec, sher;
+    reg [15:0] kap [0:H-1];
+    reg [15:0] go_ [0:H-1];
+
+    // ------------------------------------------------------------------
+    // SR: the stream router
+    // ------------------------------------------------------------------
+    localparam SR_NONE = 4'd0, SR_HDR = 4'd1, SR_FHDR = 4'd2, SR_G = 4'd3, SR_CK = 4'd4, SR_CQ = 4'd5,
+               SR_KG = 4'd6, SR_ROT = 4'd7, SR_PLEN = 4'd8, SR_PROMPT = 4'd9, SR_MAT = 4'd10,
+               SR_EMBM = 4'd11, SR_EMB = 4'd12, SR_K = 4'd14, SR_V = 4'd15;
+    reg [3:0]  sr_mode;
+    reg [18:0] sr_n;                     // words delivered so far
+    reg [18:0] sr_len;
+    wire       sr_done = (sr_n == sr_len);
+    reg [1:0]  sr_prompt_half;           // which half of the prompt word
+    reg [1:0]  sr_m_byte;                // EMBM: which byte
+    reg [12:0] sr_prompt_row;
+    reg        sr_emb8;                  // EMB: an int8 row (low and high nibble words, to bytes)
+    reg [31:0] sr_lo, sr_hi4;            // ... a pair's low nibbles; its bytes 4..7
+    reg        sr_flush;                 // ... the last 4 bytes are still to be written
+    reg [47:0] sr_ks;                    // K: the keys' scales of the position streaming in
+    reg [15:0] sr_vs_lo;
+    reg [47:0] vs_buf [0:1];             // the values' scales, by position parity
+    reg [7:0]  d0_ks;
+
+    // the matrix walk
+    reg [12:0] mat_rows;                 // rows in the matrix
+    reg [6:0]  mat_rw;                   // words per row
+    reg        mw_in_m;                  // in a chunk's multipliers
+    reg [8:0]  mw_m;                     // ... word
+    reg [8:0]  mw_mlen;
+    reg [12:0] mw_row;
+    reg [10:0] mw_crow;                  // rows left in the chunk
+    reg [6:0]  mw_w;                     // word within the row
+    // the cache walks (keys, values): position, word within it, head and word within the head
+    reg [7:0]  cw_t;
+    reg [5:0]  cw_j;
+    reg [2:0]  sr_h, sr_c;
+
+    // DP inputs (stage 0)
+    reg        d0_v, d0_first, d0_last;
+    reg [6:0]  d0_w;
+    reg [12:0] d0_row;
+    reg [31:0] d0_word;
+    reg [7:0]  d0_t;
+    reg [5:0]  d0_j;
+    reg [2:0]  d0_h;                     // keys, values: the head of the word
+
+    // the attention's user, and where its queries are
+    reg [2:0]  au_u;
+
+    // the embedding's M byte
+    reg [7:0]  eu_M;
+
+    always @(posedge clk) begin
+        d0_v <= 1'b0;
+        ms_we <= 1'b0; cka_we <= 1'b0; ckb_we <= 1'b0; ebuf_we <= 1'b0;
+        if (reset) begin
+            sr_n <= 0; sr_len <= 0; sr_flush <= 1'b0;
+        end else if (rd_go) begin
+            sr_n <= 0; sr_len <= rd_len;
+            mw_in_m <= 1'b1; mw_m <= 0; mw_row <= 0; mw_w <= 0;
+            mw_crow <= (mat_rows > CHUNK) ? CHUNK : mat_rows[10:0];
+            mw_mlen <= (((mat_rows > CHUNK) ? CHUNK : mat_rows[10:0]) + 11'd15) >> 2 & 9'h1fc;
+            cw_t <= 0; cw_j <= 0; sr_h <= 0; sr_c <= 0;
+        end else if (rd_valid) begin
+            sr_n <= sr_n + 19'd1;
+            // header: bytes 0..16 of the layer's block (the fixed shifts are not kept)
+            if (sr_mode == SR_HDR) begin
+                case (sr_n[2:0])
+                    3'd0: begin shk <= rd_data[7:0]; shv <= rd_data[15:8]; shq <= rd_data[23:16]; shwo <= rd_data[31:24]; end
+                    3'd1: begin shg <= rd_data[7:0]; shw <= rd_data[15:8]; shw2 <= rd_data[23:16]; end
+                    3'd2: begin n1s2 <= rd_data[7:0]; n2s2 <= rd_data[23:16]; end
+                    3'd3: EK <= rd_data[31:24] - 8'd16;
+                    3'd4: EV <= rd_data[7:0] - 8'd16;
+                    default: ;
+                endcase
+            end
+            if (sr_mode == SR_FHDR && sr_n == 0) begin n3s2 <= rd_data[15:8]; shc <= rd_data[23:16]; shr <= rd_data[31:24]; end
+            if (sr_mode == SR_FHDR && sr_n == 1) begin shec <= rd_data[7:0]; sher <= rd_data[15:8]; end
+            // 16-bit gains: word k (gains 2k, 2k+1) to A (k even) or B (k odd), at 256 + k/2
+            if (sr_mode == SR_G) begin
+                cka_we <= !sr_n[0]; ckb_we <= sr_n[0];
+                ckq_waddr <= {1'b1, sr_n[8:1]}; ckq_wdata <= rd_data;
+            end
+            if (sr_mode == SR_CK) begin cka_we <= 1'b1; ckq_waddr <= sr_n[8:0]; ckq_wdata <= rd_data; end
+            if (sr_mode == SR_CQ) begin ckb_we <= 1'b1; ckq_waddr <= sr_n[8:0]; ckq_wdata <= rd_data; end
+            if (sr_mode == SR_KG) begin
+                // kap at words 0..2, Go at 4..6
+                if (sr_n < 3) begin kap[2 * sr_n] <= rd_data[15:0]; kap[2 * sr_n + 1] <= rd_data[31:16]; end
+                if (sr_n >= 4 && sr_n < 7) begin go_[2 * (sr_n - 4)] <= rd_data[15:0]; go_[2 * (sr_n - 4) + 1] <= rd_data[31:16]; end
+            end
+            if (sr_mode == SR_ROT) rot[sr_n[4:0]] <= {rd_data[27:16], rd_data[11:0]};
+            if (sr_mode == SR_PLEN) begin
+                plen[2 * sr_n[1:0]] <= rd_data[8:0]; plen[2 * sr_n[1:0] + 1] <= rd_data[24:16];
+            end
+            if (sr_mode == SR_PROMPT) sr_prompt_row <= sr_prompt_half[0] ? rd_data[28:16] : rd_data[12:0];
+            if (sr_mode == SR_EMBM) eu_M <= rd_data[8 * sr_m_byte +: 8];
+            if (sr_mode == SR_EMB) begin
+                if (!sr_emb8) begin ebuf_we <= 1'b1; ebuf_waddr <= sr_n[6:0]; ebuf_wdata <= rd_data; end
+                else if (!sr_n[0]) begin
+                    // a pair's low nibbles; the last pair's bytes 4..7 go now
+                    sr_lo <= rd_data;
+                    if (sr_n != 0) begin ebuf_we <= 1'b1; ebuf_waddr <= sr_n[6:0] - 7'd1; ebuf_wdata <= sr_hi4; end
+                end else begin
+                    // its high nibbles: bytes 0..3 now, 4..7 with the next word
+                    ebuf_we <= 1'b1; ebuf_waddr <= sr_n[6:0] - 7'd1;
+                    for (int k = 0; k < 4; k = k + 1) begin
+                        ebuf_wdata[8 * k +: 8] <= {rd_data[4 * k +: 4], sr_lo[4 * k +: 4]};
+                        sr_hi4[8 * k +: 8] <= {rd_data[16 + 4 * k +: 4], sr_lo[16 + 4 * k +: 4]};
+                    end
+                    if (sr_n + 19'd1 == sr_len) sr_flush <= 1'b1;
+                end
+            end
+            if (sr_mode == SR_K) begin
+                // a position: words 0..2 its scale bytes (keys' heads 0..5, values' 0..5), 3..38 its keys
+                if (cw_j == 0) sr_ks[31:0] <= rd_data;
+                if (cw_j == 1) begin sr_ks[47:32] <= rd_data[15:0]; sr_vs_lo <= rd_data[31:16]; end
+                if (cw_j == 2) vs_buf[cw_t[0]] <= {rd_data, sr_vs_lo};
+                if (cw_j >= 3) begin
+                    d0_v <= 1'b1; d0_word <= rd_data; d0_t <= cw_t; d0_j <= cw_j - 6'd3; d0_h <= sr_h;
+                    for (int k = 0; k < 6; k = k + 1) if (sr_h == k) d0_ks <= sr_ks[8 * k +: 8];
+                    d0_first <= (sr_c == 0);
+                    d0_last  <= (sr_c == 5);
+                    sr_c <= (sr_c == 5) ? 3'd0 : sr_c + 3'd1;
+                    if (sr_c == 5) sr_h <= (sr_h == 5) ? 3'd0 : sr_h + 3'd1;
+                end
+                if (cw_j == 38) begin cw_j <= 0; cw_t <= cw_t + 8'd1; end else cw_j <= cw_j + 6'd1;
+            end
+            if (sr_mode == SR_V) begin
+                d0_v <= 1'b1; d0_word <= rd_data; d0_t <= cw_t; d0_j <= cw_j; d0_h <= sr_h;
+                d0_first <= (cw_t == 0);
+                d0_last  <= (sr_c == 5);
+                sr_c <= (sr_c == 5) ? 3'd0 : sr_c + 3'd1;
+                if (sr_c == 5) sr_h <= (sr_h == 5) ? 3'd0 : sr_h + 3'd1;
+                if (cw_j == 35) begin cw_j <= 0; cw_t <= cw_t + 8'd1; end else cw_j <= cw_j + 6'd1;
+            end
+            if (sr_mode == SR_MAT) begin
+                if (mw_in_m) begin
+                    ms_we <= 1'b1;
+                    ms_waddr <= {mw_row[10], mw_m[7:0]};
+                    ms_wdata <= rd_data;
+                    mw_m <= mw_m + 9'd1;
+                    if (mw_m == mw_mlen - 1) mw_in_m <= 1'b0;
+                end else begin
+                    d0_v <= 1'b1; d0_word <= rd_data; d0_w <= mw_w; d0_row <= mw_row;
+                    d0_first <= (mw_w == 0); d0_last <= (mw_w == mat_rw - 1);
+                    if (mw_w == mat_rw - 1) begin
+                        mw_w <= 0;
+                        mw_row <= mw_row + 13'd1;
+                        if (mw_crow == 1) begin
+                            // the chunk is done: the next one's multipliers come first
+                            mw_in_m <= 1'b1; mw_m <= 0;
+                            mw_crow <= (mat_rows - mw_row - 13'd1 > CHUNK) ? CHUNK : (mat_rows - mw_row - 13'd1);
+                            mw_mlen <= ((((mat_rows - mw_row - 13'd1 > CHUNK) ? CHUNK : (mat_rows - mw_row - 13'd1)) + 13'd15) >> 2) & 9'h1fc;
+                        end else mw_crow <= mw_crow - 11'd1;
+                    end else mw_w <= mw_w + 7'd1;
+                end
+            end
+        end else if (sr_flush) begin
+            ebuf_we <= 1'b1; ebuf_waddr <= sr_n[6:0] - 7'd1; ebuf_wdata <= sr_hi4; sr_flush <= 1'b0;
+        end
+    end
+
+    // ------------------------------------------------------------------
+    // DP: the datapath. 8 users x 8 lanes for a matrix; user 0's lanes for
+    // the scores (queries from QB) and the weighted sum (weights from A2B).
+    // A weight word is 8 nibbles, lane j's at bits 4j..4j+3, for inputs 8w'..8w'+7
+    // (XB entry w'). int4: w' = w. int8 rows come as pairs of words, the low
+    // nibbles (unsigned) then the high (signed), w' = w/2: a high word's sum
+    // counts 16 times. Users 0..NDSP-1 multiply in DSP blocks; the others by
+    // bit planes in LUTs: for weight bit b, the sum of the inputs whose lane has
+    // it set, even and odd lanes apart, then sum_b c_b (E_b + O_b) with
+    // c = 1, 2, 4, -8 (+8 for a word of low nibbles).
+    // ------------------------------------------------------------------
+    localparam K_MAT = 2'd0, K_SC = 2'd1, K_OUT = 2'd2;
+    reg [1:0]  dp_kind;
+    reg        dp_int8;
+    reg        dp_region;                // XB region: 0 (D inputs) or 1 (w2's)
+    // stage 0 -> 1: memory reads
+    always @(*) begin
+        xb_raddr  = (dp_region ? 8'd128 : 8'd0) + (dp_int8 ? {2'b0, d0_w[6:1]} : {1'b0, d0_w});
+    end
+    reg        d1_v, d1_first, d1_last;
+    reg [6:0]  d1_w;
+    reg [12:0] d1_row;
+    reg [31:0] d1_word;
+    reg [7:0]  d1_t;
+    reg [5:0]  d1_j;
+    reg [7:0]  d1_ks;
+    reg [2:0]  d1_h, d2_h, d3_h, d4_h, res_h;
+    always @(posedge clk) begin
+        d1_v <= d0_v && !reset;
+        d1_first <= d0_first; d1_last <= d0_last; d1_w <= d0_w; d1_row <= d0_row; d1_word <= d0_word;
+        d1_t <= d0_t; d1_j <= d0_j; d1_ks <= d0_ks;
+        d1_h <= d0_h; d2_h <= d1_h; d3_h <= d2_h; d4_h <= d3_h;
+    end
+    // stage 1 -> 2: each lane's weight and inputs
+    reg        d2_v, d2_first, d2_last, d2_hi, d2_lo8;
+    reg [12:0] d2_row;
+    reg [7:0]  d2_t;
+    reg [5:0]  d2_j;
+    reg [7:0]  d2_ks;                    // the key scale byte of this head (scores)
+    reg [31:0] nb2;                      // the weight word
+    reg signed [4:0] w2 [0:7];           // the DSP users' weights: a nibble, signed unless a low nibble of int8
+    reg signed [8:0] x2 [0:NDSP-1][0:7]; // their inputs (user 0's weighted sum: u8)
+    reg signed [7:0] xs2 [NDSP:U-1][0:7];
+    wire       d1_lo8 = dp_int8 && !d1_w[0];
+    always @(posedge clk) begin
+        d2_v <= d1_v && !reset;
+        d2_first <= d1_first; d2_last <= d1_last; d2_row <= d1_row; d2_t <= d1_t; d2_j <= d1_j; d2_ks <= d1_ks;
+        d2_hi <= dp_int8 && d1_w[0]; d2_lo8 <= d1_lo8;
+        nb2 <= d1_word;
+        for (int j = 0; j < 8; j = j + 1) begin
+            w2[j] <= {d1_lo8 ? 1'b0 : d1_word[4 * j + 3], d1_word[4 * j +: 4]};
+            if (dp_kind == K_SC) x2[0][j] <= {qb_q[8 * j + 7], qb_q[8 * j +: 8]};
+            else if (dp_kind == K_OUT) begin
+                for (int k = 0; k < 6; k = k + 1) if (d1_h == k) x2[0][j] <= {1'b0, a2b_q[8 * k +: 8]};
+            end else x2[0][j] <= {xb_q[0][8 * j + 7], xb_q[0][8 * j +: 8]};
+            for (int i = 1; i < NDSP; i = i + 1) x2[i][j] <= {xb_q[i][8 * j + 7], xb_q[i][8 * j +: 8]};
+            for (int i = NDSP; i < U; i = i + 1) xs2[i][j] <= xb_q[i][8 * j +: 8];
+        end
+    end
+    // stage 2 -> 3: products (DSP users), gated sums (the others)
+    function automatic signed [9:0] gsum4(input [3:0] on, input signed [7:0] a, input signed [7:0] b,
+                                          input signed [7:0] c, input signed [7:0] d);
+        gsum4 = (on[0] ? a : 8'sd0) + (on[1] ? b : 8'sd0) + (on[2] ? c : 8'sd0) + (on[3] ? d : 8'sd0);
+    endfunction
+    reg signed [13:0] p3 [0:NDSP-1][0:7];
+    reg signed [9:0]  pe3 [NDSP:U-1][0:3];
+    reg signed [9:0]  po3 [NDSP:U-1][0:3];
+    reg        d3_v, d3_first, d3_last, d3_hi, d3_lo8;
+    reg [12:0] d3_row;
+    reg [7:0]  d3_t;
+    reg [5:0]  d3_j;
+    reg [7:0]  d3_ks;
+    always @(posedge clk) begin
+        d3_v <= d2_v && !reset;
+        d3_first <= d2_first; d3_last <= d2_last; d3_row <= d2_row; d3_t <= d2_t; d3_j <= d2_j; d3_ks <= d2_ks;
+        d3_hi <= d2_hi; d3_lo8 <= d2_lo8;
+        for (int i = 0; i < NDSP; i = i + 1)
+            for (int j = 0; j < 8; j = j + 1) p3[i][j] <= w2[j] * x2[i][j];
+        for (int i = NDSP; i < U; i = i + 1)
+            for (int b = 0; b < 4; b = b + 1) begin
+                pe3[i][b] <= gsum4({nb2[24 + b], nb2[16 + b], nb2[8 + b], nb2[b]}, xs2[i][0], xs2[i][2], xs2[i][4], xs2[i][6]);
+                po3[i][b] <= gsum4({nb2[28 + b], nb2[20 + b], nb2[12 + b], nb2[4 + b]}, xs2[i][1], xs2[i][3], xs2[i][5], xs2[i][7]);
+            end
+    end
+    // stage 3 -> 4: even and odd lanes summed apart
+    reg signed [16:0] ev4 [0:U-1];
+    reg signed [16:0] od4 [0:U-1];
+    reg        d4_v, d4_first, d4_last, d4_hi;
+    reg [12:0] d4_row;
+    reg [7:0]  d4_t;
+    reg [5:0]  d4_j;
+    reg [7:0]  d4_ks;
+    reg signed [13:0] p4 [0:7];          // user 0's products, for the weighted sum
+    always @(posedge clk) begin
+        d4_v <= d3_v && !reset;
+        d4_first <= d3_first; d4_last <= d3_last; d4_row <= d3_row; d4_t <= d3_t; d4_j <= d3_j; d4_ks <= d3_ks;
+        d4_hi <= d3_hi;
+        for (int i = 0; i < NDSP; i = i + 1) begin
+            ev4[i] <= p3[i][0] + p3[i][2] + p3[i][4] + p3[i][6];
+            od4[i] <= p3[i][1] + p3[i][3] + p3[i][5] + p3[i][7];
+        end
+        for (int i = NDSP; i < U; i = i + 1) begin
+            ev4[i] <= pe3[i][0] + (pe3[i][1] <<< 1) + (pe3[i][2] <<< 2) + (d3_lo8 ? (pe3[i][3] <<< 3) : -(pe3[i][3] <<< 3));
+            od4[i] <= po3[i][0] + (po3[i][1] <<< 1) + (po3[i][2] <<< 2) + (d3_lo8 ? (po3[i][3] <<< 3) : -(po3[i][3] <<< 3));
+        end
+        for (int j = 0; j < 8; j = j + 1) p4[j] <= p3[0][j];
+    end
+    // stage 4: the word's sum, and the row's running sum
+    reg signed [26:0] acc [0:U-1];
+    reg        res_v;                    // acc holds a finished row (matrix) or head (scores)
+    reg [12:0] res_row;
+    reg [7:0]  res_t;
+    reg [5:0]  res_j;
+    reg [7:0]  res_ks;
+    always @(posedge clk) begin
+        res_v <= d4_v && d4_last && dp_kind != K_OUT && !reset;
+        // the finished row's (or head's) place: held until the next one, the PP reads it for 8+ cycles
+        if (d4_v && d4_last) begin res_row <= d4_row; res_t <= d4_t; res_j <= d4_j; res_ks <= d4_ks; res_h <= d4_h; end
+        if (d4_v && dp_kind != K_OUT)
+            for (int i = 0; i < U; i = i + 1)
+                acc[i] <= (d4_first ? 27'sd0 : acc[i]) + (d4_hi ? ((ev4[i] + od4[i]) <<< 4) : (ev4[i] + od4[i]));
+    end
+    // the weighted sum of values (in SCB words 0..35): VACC[j] += user 0's 8 products
+    // (first position: =). Read at stage 3, written at stage 4.
+    reg [191:0] vacc_new;
+    always @(*) for (int j = 0; j < 8; j = j + 1)
+        vacc_new[24 * j +: 24] = (d4_first ? 24'sd0 : $signed(scb_q[24 * j +: 24])) + p4[j];
+    wire dp_busy = d0_v || d1_v || d2_v || d3_v || d4_v || res_v;
+
+    // ------------------------------------------------------------------
+    // PP: a finished matrix row, one user a cycle
+    // ------------------------------------------------------------------
+    localparam P_QKV = 3'd0, P_RES = 3'd1, P_W13 = 3'd2, P_CLS = 3'd3;
+    reg [2:0]  pp_mode;
+    reg [7:0]  pp_sh;                    // P_CLS: the shift
+    reg [12:0] pp_base;                  // P_CLS: first word of this matrix
+    reg signed [23:0] pp_acc [0:U-1];    // |acc| < 2^23 for every matrix of this model
+    reg [12:0] pp_row;
+    reg        pp_run;
+    reg [3:0]  pp_u;
+    // stages: Q1 (two products), Q1b (their sum), Q2 (shifted), Q3 (the phase's op), Q4 (write back)
+    reg        q1_v, q1b_v, q2_v, q3_v, q4_v;
+    reg [2:0]  q1_u, q1b_u, q2_u, q3_u, q4_u;
+    reg signed [21:0] q1_lo, q1_hi;      // acc[11:0] (unsigned) * M, acc[23:12] * M
+    reg [7:0]  q1_sh, q1b_sh;
+    reg signed [32:0] q1b_prod;
+    reg signed [32:0] q2_y;
+    reg signed [17:0] q2_xold;           // P_RES: the residual's value in this row's lane
+    reg signed [15:0] q2_silu;
+    reg signed [23:0] q3_rot [0:1];      // even channel: e c, e s; odd: o s, o c
+    reg signed [17:0] q3_x;
+    reg signed [31:0] q3_silu_prod;
+    reg        q3_first;
+    // per user, in LUT RAM: k/q: the even channel of a rotary pair, the group's first rotated
+    // pair; w13: the gate of this output; v: the largest magnitude in the head, per buffer
+    reg [47:0] pecs [0:U-1];             // the even channel's {e s, e c}
+    reg [31:0] gb [0:U-1];
+    reg signed [9:0]  g13 [0:U-1];
+    reg [15:0] amax_v [0:15];
+    // q2_y narrowed for each use (the spec's clips)
+    wire signed [47:0] q2_c13 = clip_sym(q2_y, 12), q2_c16 = sat_tc(q2_y, 15), q2_c18 = clip_sym(q2_y, 17), q2_c10 = sat_tc(q2_y, 9);
+    wire signed [12:0] q2_y13 = q2_c13[12:0];                    // +-QK_LIM
+    wire signed [15:0] q2_y16 = q2_c16[15:0];                    // -32768..32767
+    wire signed [17:0] q2_y18 = q2_c18[17:0];                    // +-XLIM
+    wire signed [9:0]  q2_y10 = q2_c10[9:0];                     // -512..511
+    wire [15:0] q2_abs = (q2_y16 < 0) ? -q2_y16 : q2_y16;
+    wire signed [18:0] q2_xsum = q2_xold + q2_y18;
+    wire signed [47:0] q2_xc = clip_sym(q2_xsum, 17);
+    wire signed [11:0] rot_c = rot[pp_ch[5:1]][11:0], rot_s = rot[pp_ch[5:1]][23:12];
+    // the row's place: block (qkv), channel within a head, head
+    wire [9:0]  pp_c   = (pp_row >= 576) ? pp_row - 576 : (pp_row >= 288) ? pp_row - 288 : pp_row;
+    wire [2:0]  pp_h   = (pp_c >= 240) ? 3'd5 : (pp_c >= 192) ? 3'd4 : (pp_c >= 144) ? 3'd3
+                       : (pp_c >= 96) ? 3'd2 : (pp_c >= 48) ? 3'd1 : 3'd0;
+    wire [9:0]  pp_c48 = {pp_h, 5'd0} + {pp_h, 4'd0};
+    wire [5:0]  pp_ch  = pp_c - pp_c48;
+    wire [1:0]  pp_blk = (pp_row >= 576) ? 2'd2 : (pp_row >= 288) ? 2'd1 : 2'd0;     // k, v, q
+    wire        pp_buf = pp_h[0];
+    reg        layer_w2;                 // P_RES: this is w2 (else wo)
+    reg        hj_req;
+    reg [1:0]  hj_req_kind;
+    reg [2:0]  hj_req_head;
+    // rotation results, rounded (1024 = 1)
+    // (e, o) -> (e c - o s, e s + o c), 1024 = 1, rounded
+    wire signed [11:0] rot_m0 = pp_ch[0] ? rot_s : rot_c, rot_m1 = pp_ch[0] ? rot_c : rot_s;
+    wire [47:0] pecs_rd = pecs[q3_u];
+    wire signed [24:0] rot_re = (($signed(pecs_rd[23:0]) - q3_rot[0]) >>> 9) + 25'sd1;
+    wire signed [24:0] rot_im = (($signed(pecs_rd[47:24]) + q3_rot[1]) >>> 9) + 25'sd1;
+    wire signed [15:0] rot_e = rot_re[16:1], rot_o = rot_im[16:1];
+    // w13: silu(g) * w >> 14, clipped to 8 bits
+    wire signed [18:0] silu_r = ((q3_silu_prod >>> 13) + 19'sd1) >>> 1;
+    wire signed [47:0] silu_c = clip_sym(silu_r, 7);
+    wire signed [7:0]  silu_b = silu_c[7:0];
+    // the shared square (EU, PP; they never run together), and the sum-of-squares update
+    reg signed [35:0] sq_r;
+    reg        sq_v, sq_first;
+    reg [2:0]  sq_u;
+    wire signed [17:0] sq_in = e4_v ? e4_x : q3_x;
+    wire [2:0] ss_ra = sq_v ? sq_u : nu_u;
+    wire [43:0] ss_rd = ss[ss_ra];
+    wire signed [31:0] best_rd = best[q2_u];
+    always @(*) begin
+        ms_raddr = {res_row[10], res_row[9:2]};
+    end
+    always @(posedge clk) begin
+        res_we <= 1'b0; tb_we <= 1'b0; vhb_we <= 1'b0; hj_req <= 1'b0; xb_we <= 0;
+        // the other writers of XB and RES, all here
+        if (nu_write) begin
+            xb_we[n4_u] <= 1'b1; xb_waddr <= {2'b0, n4_w}; xb_be <= 8'b11 << {n4_q, 1'b0}; xb_wdata <= {4{nu_out}};
+        end
+        if (ao_write) begin
+            xb_we[au_u] <= 1'b1; xb_waddr <= {2'b0, o3_j}; xb_be <= 8'd1 << o3_l; xb_wdata <= {8{o3_b}};
+        end
+        if (e4_v) begin res_we <= 1'b1; res_waddr <= eu_u * 36 + e4_i[8:3]; res_lane <= e4_i[2:0]; res_wval <= e4_x; end
+        // squares: EU (e4), PP (Q3, P_RES), then the sum of squares
+        sq_r <= sq_in * sq_in;
+        sq_v <= e4_v || (q3_v && pp_mode == P_RES);
+        sq_u <= e4_v ? eu_u : q3_u;
+        sq_first <= e4_v ? (e4_i == 0) : q3_first;
+        if (sq_v) ss[sq_u] <= (sq_first ? 44'd0 : ss_rd) + {8'd0, sq_r};
+        // ---- the row
+        if (reset) pp_run <= 1'b0;
+        else if (res_v && dp_kind == K_MAT) begin pp_run <= 1'b1; pp_u <= 0; end
+        else if (pp_run) begin
+            pp_u <= pp_u + 4'd1;
+            if (pp_u == U - 1) pp_run <= 1'b0;
+        end
+        if (res_v && dp_kind == K_MAT) begin
+            for (int i = 0; i < U; i = i + 1) pp_acc[i] <= acc[i][23:0];
+            pp_row <= res_row;
+        end
+        q1_v <= pp_run && !reset; q1b_v <= q1_v && !reset; q2_v <= q1b_v && !reset;
+        q3_v <= q2_v && !reset; q4_v <= q3_v && !reset;
+        // Q0 -> Q1: the products with the row's multiplier
+        q1_u <= pp_u[2:0];
+        q1_lo <= $signed({1'b0, pp_acc[pp_u[2:0]][11:0]}) * $signed({1'b0, ms_q[8 * pp_row[1:0] +: 8]});
+        q1_hi <= $signed(pp_acc[pp_u[2:0]][23:12]) * $signed({1'b0, ms_q[8 * pp_row[1:0] +: 8]});
+        q1_sh <= (pp_mode == P_QKV) ? (pp_blk == 0 ? shk : pp_blk == 1 ? shv : shq)
+               : (pp_mode == P_W13) ? (pp_row[0] ? shw : shg)
+               : (pp_mode == P_CLS) ? pp_sh : (layer_w2 ? shw2 : shwo);
+        // Q1 -> Q1b: their sum
+        q1b_u <= q1_u; q1b_sh <= q1_sh;
+        q1b_prod <= (q1_hi <<< 12) + q1_lo;
+        // Q1b -> Q2: shift (1..16: llm_int); the residual's lane; the gate's SiLU
+        q2_u <= q1b_u;
+        q2_y <= ((q1b_prod >>> (q1b_sh[3:0] - 4'd1)) + 33'sd1) >>> 1;
+        for (int k = 0; k < 8; k = k + 1) if (pp_row[2:0] == k) q2_xold <= res_q[18 * k +: 18];
+        q2_silu <= silu_rom[g13[q1b_u] + 10'sd512];
+        // Q2 -> Q3: the operation of the phase
+        q3_u <= q2_u;
+        q3_first <= (pp_row == 0);
+        if (q2_v) begin
+            case (pp_mode)
+                P_QKV: if (pp_blk != 1) begin
+                    q3_rot[0] <= q2_y13 * rot_m0;
+                    q3_rot[1] <= q2_y13 * rot_m1;
+                end else begin
+                    vhb_we <= 1'b1; vhb_waddr <= {pp_buf, 9'd0} + q2_u * 48 + pp_ch;
+                    vhb_wdata <= q2_y16;
+                    if (pp_ch == 0 || q2_abs > amax_v[{pp_buf, q2_u}]) amax_v[{pp_buf, q2_u}] <= q2_abs;
+                end
+                P_RES: q3_x <= q2_xc[17:0];
+                P_W13: if (!pp_row[0]) g13[q2_u] <= q2_y10;
+                       else q3_silu_prod <= q2_silu * q2_y16;
+                P_CLS: if ((pp_base == 0 && pp_row == 0) || q2_y > best_rd) begin
+                           best[q2_u] <= q2_y[31:0]; arg[q2_u] <= pp_row + pp_base;
+                       end
+                default: ;
+            endcase
+        end
+        // Q3 -> Q4: write back
+        q4_u <= q3_u;
+        if (q3_v) begin
+            case (pp_mode)
+                P_QKV: if (pp_blk != 1 && !pp_ch[0]) pecs[q3_u] <= {q3_rot[1], q3_rot[0]};
+                else if (pp_blk != 1) begin
+                    if (pp_ch[1] == 1'b0) gb[q3_u] <= {rot_o, rot_e};
+                    else begin
+                        // the group of 4 is complete: H4, into TB
+                        tb_we <= 1'b1;
+                        tb_waddr <= {pp_buf, 7'd0} + q3_u * 12 + pp_ch[5:2];
+                        tb_wdata <= h4(gb[q3_u][15:0], gb[q3_u][31:16], rot_e, rot_o);
+                    end
+                end
+                P_RES: begin
+                    res_we <= 1'b1; res_waddr <= q3_u * 36 + pp_row[8:3]; res_lane <= pp_row[2:0]; res_wval <= q3_x;
+                end
+                P_W13: if (pp_row[0]) begin
+                    xb_we[q3_u] <= 1'b1; xb_waddr <= 8'd128 + pp_row[10:4];
+                    xb_be <= 8'd1 << pp_row[3:1]; xb_wdata <= {8{silu_b}};
+                end
+                default: ;
+            endcase
+            // the head's last channel, after the last user: its job
+            if (pp_mode == P_QKV && pp_ch == 47 && q3_u == U - 1) begin
+                hj_req <= 1'b1; hj_req_kind <= pp_blk; hj_req_head <= pp_h;
+            end
+        end
+    end
+    wire pp_busy = pp_run || q1_v || q1b_v || q2_v || q3_v || q4_v || sq_v;
+
+    function automatic [63:0] h4(input signed [15:0] a, input signed [15:0] b, input signed [15:0] c, input signed [15:0] d);
+        reg signed [15:0] t0, t1, t2, t3;
+        begin
+            t0 = a + b + c + d; t1 = a - b + c - d; t2 = a + b - c - d; t3 = a - b - c + d;
+            h4 = {t3, t2, t1, t0};
+        end
+    endfunction
+
+    // ------------------------------------------------------------------
+    // HJ: a head's job, user by user. Keys and queries: the H12 half of the
+    // Hadamard rotation and the per-channel gain; keys and values: the
+    // per-head scale and the 4-bit packing, into KVW.
+    // ------------------------------------------------------------------
+    localparam HJ_IDLE = 3'd0, HJ_LOAD = 3'd1, HJ_SUM = 3'd2, HJ_QUANT = 3'd3, HJ_NEXT = 3'd4, HJ_SCALE = 3'd5;
+    reg [2:0]  hj_state;
+    reg [1:0]  hj_kind;                  // 0 k, 1 v, 2 q
+    reg [2:0]  hj_head;
+    reg [2:0]  hj_u;
+    reg [5:0]  hj_i;                     // channel 0..47
+    reg [3:0]  hj_a;
+    reg [63:0] tr [0:11];                // the user's 12 groups
+    reg [15:0] hj_amax;
+    reg [31:0] hj_pack;                  // 8 nibbles
+    reg [4:0]  hj_m;                     // the scale: m in 16..31
+    reg signed [5:0] hj_e;               // ... and e in -4..11
+    reg        hj_quant_done;            // keys: SUM is done, QUANT next
+    reg        sc_busy;                  // SCALE: A = amax * 32/15 normalised to m * 2^e
+    reg [16:0] sc_x;
+    reg signed [5:0] sc_e;
+    reg        s1_sum_mode, s2_sum_mode;
+    // pipeline of SUM and QUANT: s1 (sum / read), s2 (product), s3 (shift, store)
+    reg        s1_v, s2_v, s3_v;
+    reg [5:0]  s1_i, s2_i, s3_i;
+    reg signed [17:0] s1_sum;            // clipped to 18 bits
+    reg signed [35:0] s2_prod;
+    wire hj_buf = hj_head[0];
+    wire [8:0] hj_c = hj_head * 48 + hj_i;
+    function automatic signed [20:0] h12_sum(input [3:0] row);
+        integer a;
+        reg signed [20:0] s;
+        reg [11:0] sg;
+        begin
+            s = 0; sg = h12_row(row);
+            for (a = 0; a < 12; a = a + 1)
+                s = sg[a] ? s + $signed(tr[a][15:0]) : s - $signed(tr[a][15:0]);   // tr rotates: [15:0] is value b
+            h12_sum = s;
+        end
+    endfunction
+    wire signed [20:0] hj_h12 = h12_sum(hj_i[5:2]);
+    wire signed [47:0] hj_h12c = clip_sym(hj_h12, 17);
+    // the scale's end: m and e from x (32..63 after right shifts, or 16..31)
+    wire [6:0]  sc_mr = ({1'b0, sc_x[5:0]} + 7'd1) >> 1;         // x in 32..63: rounded to 16..32
+    wire signed [5:0] sc_er = sc_e + 6'sd1;
+    // shifts and clips of the s2 products
+    wire signed [16:0] hj_kq = ((s2_prod >>> (SK - 1)) + 36'sd1) >>> 1;               // keys: 16 bits (|.| <= 2^14)
+    wire signed [15:0] hj_qq = ((s2_prod >>> (SQ - 1)) + 36'sd1) >>> 1;               // queries, then to 8 bits
+    wire signed [47:0] hj_q8c = clip_sym(hj_qq, 7);
+    wire signed [7:0]  hj_q8 = hj_q8c[7:0];
+    // quant: rshift by 12 + e (8..23) to 4 bits
+    wire signed [28:0] hj_p29 = s2_prod[28:0];                    // khb or vhb (16) times the reciprocal (13)
+    wire signed [28:0] hj_t = (hj_p29 >>> 7) >>> (hj_e + 6'sd4);
+    wire signed [21:0] hj_r = ($signed(hj_t[21:0]) + 22'sd1) >>> 1;
+    wire signed [47:0] hj_nc = sat_tc(hj_r, 3);
+    wire [3:0]  hj_n = hj_nc[3:0];
+    wire [15:0] hj_kabs = (hj_kq < 0) ? -hj_kq[15:0] : hj_kq[15:0];
+    always @(*) begin
+        tb_raddr  = {hj_buf, 7'd0} + hj_u * 12 + hj_a;
+        ckq_raddr = (nu_state != 3'd0) ? {1'b1, 1'b0, nu_w, nu_q[1]} : (eu_busy || e1_v) ? {1'b1, 1'b0, eu_i[8:2]} : {1'b0, hj_c[8:1]};
+        khb_raddr = hj_i;
+        vhb_raddr = {hj_buf, 9'd0} + hj_u * 48 + hj_i;
+    end
+    always @(posedge clk) begin
+        kvw_we <= 1'b0; qb_we <= 1'b0; khb_we <= 1'b0;
+        s1_v <= 1'b0;
+        if (reset) begin
+            hj_state <= HJ_IDLE; s2_v <= 1'b0; s3_v <= 1'b0; hj_quant_done <= 1'b0; sc_busy <= 1'b0;
+        end else begin
+            if (hj_req && hj_state != HJ_IDLE) $display("llm_engine: a head job came while one was running");
+            case (hj_state)
+                HJ_IDLE: if (hj_req) begin
+                    hj_kind <= hj_req_kind; hj_head <= hj_req_head; hj_u <= 0;
+                    hj_a <= 0; hj_i <= 0;
+                    hj_state <= (hj_req_kind == 2'd1) ? HJ_SCALE : HJ_LOAD;
+                end
+                HJ_LOAD: begin
+                    // tb_q is the group read last cycle
+                    if (hj_a != 0) tr[hj_a - 1] <= tb_q;
+                    if (hj_a == 12) begin hj_a <= 0; hj_i <= 0; hj_amax <= 0; hj_state <= HJ_SUM; end
+                    else hj_a <= hj_a + 4'd1;
+                end
+                HJ_SUM: begin
+                    s1_v <= 1'b1; s1_i <= hj_i; s1_sum_mode <= 1'b1;
+                    s1_sum <= hj_h12c[17:0];
+                    for (int a = 0; a < 12; a = a + 1) tr[a] <= {tr[a][15:0], tr[a][63:16]};
+                    if (hj_i == 47) hj_state <= HJ_NEXT; else hj_i <= hj_i + 6'd1;
+                end
+                HJ_SCALE: begin
+                    // A = amax * 4369 >> 11; e = bitlen(A) - 5, m = rshift(A, e); m = 32 -> 16, e + 1
+                    if (!sc_busy) begin
+                        sc_x <= mulk({5'd0, hj_kind == 2'd0 ? hj_amax : amax_v[{hj_buf, hj_u}]}, 4369) >> 11;
+                        sc_e <= 0; sc_busy <= 1'b1;
+                    end else if (sc_x == 0) begin
+                        hj_m <= 5'd16; hj_e <= -6'sd4; sc_busy <= 1'b0; hj_i <= 0; hj_state <= HJ_QUANT;
+                    end else if (sc_x >= 64) begin
+                        sc_x <= sc_x >> 1; sc_e <= sc_e + 6'sd1;
+                    end else if (sc_x >= 32) begin
+                        hj_m <= (sc_mr == 32) ? 5'd16 : sc_mr[4:0];
+                        hj_e <= (sc_mr == 32) ? ((sc_er + 6'sd1 > 11) ? 6'sd11 : sc_er + 6'sd1) : ((sc_er > 11) ? 6'sd11 : sc_er);
+                        sc_busy <= 1'b0; hj_i <= 0; hj_state <= HJ_QUANT;
+                    end else if (sc_x >= 16) begin
+                        hj_m <= sc_x[4:0]; hj_e <= (sc_e < -4) ? -6'sd4 : sc_e;
+                        sc_busy <= 1'b0; hj_i <= 0; hj_state <= HJ_QUANT;
+                    end else begin
+                        sc_x <= sc_x << 1; sc_e <= sc_e - 6'sd1;
+                    end
+                end
+                HJ_QUANT: begin
+                    s1_v <= 1'b1; s1_i <= hj_i; s1_sum_mode <= 1'b0;
+                    if (hj_i == 47) hj_state <= HJ_NEXT; else hj_i <= hj_i + 6'd1;
+                end
+                HJ_NEXT: if (!s1_v && !s2_v && !s3_v) begin
+                    // this user is done (keys: SUM then QUANT)
+                    if (hj_kind == 2'd0 && !hj_quant_done) begin
+                        hj_quant_done <= 1'b1; hj_state <= HJ_SCALE;
+                    end else begin
+                        hj_quant_done <= 1'b0;
+                        if (hj_kind != 2'd2) begin
+                            // the scale byte: slot (v ? 6 : 0) + head, at word 72 + slot/4, byte slot%4
+                            kvw_we <= 1'b1;
+                            kvw_waddr <= hj_u * 128 + 10'd72 + ((hj_kind == 2'd1 ? 4'd6 : 4'd0) + hj_head) / 4;
+                            kvw_be <= 4'd1 << (((hj_kind == 2'd1 ? 4'd6 : 4'd0) + hj_head) % 4);
+                            kvw_wdata <= {4{hj_m[3:0], hj_e[3:0] + 4'd4}};
+                        end
+                        if (hj_u == U - 1) hj_state <= HJ_IDLE;
+                        else begin
+                            hj_u <= hj_u + 3'd1; hj_a <= 0; hj_i <= 0;
+                            hj_state <= (hj_kind == 2'd1) ? HJ_SCALE : HJ_LOAD;
+                        end
+                    end
+                end
+                default: hj_state <= HJ_IDLE;
+            endcase
+            // s1 -> s2: the product (gain, or the scale's reciprocal)
+            s2_v <= s1_v; s2_i <= s1_i;
+            s2_sum_mode <= s1_sum_mode;
+            if (s1_sum_mode)
+                s2_prod <= s1_sum * $signed({1'b0, s1_i[0] ? (hj_kind == 2'd0 ? cka_q[31:16] : ckb_q[31:16])
+                                                                       : (hj_kind == 2'd0 ? cka_q[15:0] : ckb_q[15:0])});
+            else
+                s2_prod <= $signed(hj_kind == 2'd0 ? khb_q : vhb_q) * $signed({1'b0, recip_tab(hj_m[3:0])});
+            // s2 -> s3: shift and store
+            s3_v <= s2_v;
+            if (s2_v) begin
+                if (s2_sum_mode) begin
+                    if (hj_kind == 2'd0) begin
+                        khb_we <= 1'b1; khb_waddr <= s2_i; khb_wdata <= hj_kq[15:0];
+                        if (hj_kabs > hj_amax) hj_amax <= hj_kabs;
+                    end else begin
+                        qb_we <= 1'b1; qb_waddr <= hj_u * 36 + hj_head * 6 + s2_i[5:3];
+                        qb_byte <= s2_i[2:0]; qb_wval <= hj_q8;
+                    end
+                end else begin
+                    for (int k = 0; k < 8; k = k + 1) if (s2_i[2:0] == k) hj_pack[4 * k +: 4] <= hj_n;
+                    if (s2_i[2:0] == 3'd7) begin
+                        kvw_we <= 1'b1; kvw_be <= 4'b1111;
+                        kvw_waddr <= hj_u * 128 + (hj_kind == 2'd1 ? 36 : 0) + hj_head * 6 + s2_i[5:3];
+                        kvw_wdata <= {hj_n, hj_pack[27:0]};
+                    end
+                end
+            end
+        end
+    end
+    wire hj_busy = (hj_state != HJ_IDLE) || hj_req;
+
+    // ------------------------------------------------------------------
+    // NU: RMSNorm. Per user: 1/sqrt(sum of squares) from a table; then each
+    // value x -> clip((x * G >> 16) * r >> (s2 + e)), 2 lanes a cycle, into XB.
+    // ------------------------------------------------------------------
+    reg        nu_go;
+    reg [7:0]  nu_s2;
+    reg [2:0]  nu_u;
+    reg [5:0]  nu_w;
+    reg [1:0]  nu_q;                     // quarter of the entry: lanes 2q, 2q+1
+    reg [2:0]  nu_state;                 // 0 idle, 1 load, 4 scale, 2 table, 3 run
+    reg [43:0] nu_x;
+    reg [5:0]  nu_e;
+    reg [16:0] nu_r;
+    reg [16:0] rsqrt_q;
+    reg [7:0]  nu_m;
+    reg        n1_v, n2_v, n3_v, n4_v;
+    reg [1:0]  n1_q, n2_q, n3_q, n4_q;
+    reg [2:0]  n1_u, n2_u, n3_u, n4_u;
+    reg [5:0]  n1_w, n2_w, n3_w, n4_w;
+    reg [5:0]  n2_e, n3_e, n4_e;
+    reg [16:0] n2_r, n3_r;
+    reg signed [34:0] n2_p [0:1];
+    reg signed [17:0] n3_t [0:1];
+    reg signed [35:0] n4_p [0:1];
+    always @(posedge clk) rsqrt_q <= rsqrt_rom[nu_m];
+    // lane 0's multiplier, which the embedding also uses (the two never run together)
+    wire [31:0] nu_g = n1_q[0] ? ckb_q : cka_q;                  // lanes 2q, 2q+1's gains
+    reg signed [17:0] nu_x0, nu_x1;
+    always @(*) begin
+        nu_x0 = res_q[17:0]; nu_x1 = res_q[35:18];
+        for (int k = 1; k < 4; k = k + 1) if (n1_q == k) begin nu_x0 = res_q[36 * k +: 18]; nu_x1 = res_q[36 * k + 18 +: 18]; end
+    end
+    wire signed [17:0] mul0_a = eu_busy ? {e2_p[16], e2_p} : nu_x0;
+    wire signed [16:0] mul0_b = eu_busy ? {e2_g[15], e2_g} : $signed({1'b0, nu_g[15:0]});
+    wire signed [34:0] mul0 = mul0_a * mul0_b;
+    always @(posedge clk) begin
+        n1_v <= 1'b0;
+        if (reset) begin
+            nu_state <= 3'd0; n2_v <= 1'b0; n3_v <= 1'b0; n4_v <= 1'b0;
+        end else begin
+            case (nu_state)
+                3'd0: if (nu_go) begin nu_u <= 0; nu_w <= 0; nu_q <= 0; nu_state <= 3'd1; end
+                3'd1: begin nu_x <= (ss_rd == 0) ? 44'd1 : ss_rd; nu_e <= 0; nu_state <= 3'd4; end
+                3'd4: begin
+                    // e: the even shift that leaves 7 or 8 bits of the sum of squares
+                    if (nu_x[43:8] != 0) begin nu_x <= nu_x >> 2; nu_e <= nu_e + 6'd1; end
+                    else begin nu_m <= nu_x[7:0]; nu_state <= 3'd2; end
+                end
+                3'd2: nu_state <= 3'd3;          // the table is read
+                3'd3: begin
+                    if (nu_w == 0 && nu_q == 0) nu_r <= rsqrt_q;
+                    n1_v <= 1'b1; n1_u <= nu_u; n1_w <= nu_w; n1_q <= nu_q;
+                    nu_q <= nu_q + 2'd1;
+                    if (nu_q == 2'd3) begin
+                        if (nu_w == 35) begin
+                            nu_w <= 0;
+                            if (nu_u == U - 1) nu_state <= 3'd0;
+                            else begin nu_u <= nu_u + 3'd1; nu_state <= 3'd1; end
+                        end else nu_w <= nu_w + 6'd1;
+                    end
+                end
+                default: nu_state <= 3'd0;
+            endcase
+            // n1 (RES and the gains were read last cycle) -> n2: x * G
+            n2_v <= n1_v; n2_u <= n1_u; n2_w <= n1_w; n2_q <= n1_q; n2_e <= nu_e;
+            n2_r <= (n1_w == 0 && n1_q == 0) ? rsqrt_q : nu_r;
+            n2_p[0] <= mul0;
+            n2_p[1] <= nu_x1 * $signed({1'b0, nu_g[31:16]});
+            // n2 -> n3: >> 16
+            n3_v <= n2_v; n3_u <= n2_u; n3_w <= n2_w; n3_q <= n2_q; n3_e <= n2_e;
+            for (int j = 0; j < 2; j = j + 1) n3_t[j] <= ((n2_p[j] >>> 15) + 35'sd1) >>> 1;
+            n3_r <= n2_r;
+            // n3 -> n4: * r
+            n4_v <= n3_v; n4_u <= n3_u; n4_w <= n3_w; n4_q <= n3_q; n4_e <= n3_e;
+            for (int j = 0; j < 2; j = j + 1) n4_p[j] <= n3_t[j] * $signed({1'b0, n3_r});
+        end
+    end
+    wire nu_busy = (nu_state != 3'd0) || n1_v || n2_v || n3_v || n4_v;
+    // n4 -> XB: >> (s2 + e), s2 in 10..13 (llm_int), e in 0..18; clipped to 8 bits; a quarter entry a cycle
+    wire [4:0]  nu_sv = nu_s2[4:0] - 5'd10 + n4_e[4:0];
+    reg  [15:0] nu_out;
+    reg signed [26:0] nu_p9 [0:1], nu_t [0:1], nu_rr [0:1];
+    reg signed [47:0] nu_c [0:1];
+    always @(*) for (int j = 0; j < 2; j = j + 1) begin
+        nu_p9[j] = n4_p[j] >>> 9;                                   // |n4_p| < 2^35
+        nu_t[j]  = nu_p9[j] >>> nu_sv;
+        nu_rr[j] = (nu_t[j] + 27'sd1) >>> 1;
+        nu_c[j]  = clip_sym(nu_rr[j], 7);
+        nu_out[8 * j +: 8] = nu_c[j][7:0];
+    end
+    wire nu_write = n4_v;
+
+    // ------------------------------------------------------------------
+    // EU: an input word's row (in EBUF) to the residual, one value a cycle:
+    // x = clip((q * M) * Ge >> she), she in 15..22 (llm_int)
+    // ------------------------------------------------------------------
+    reg        eu_go, eu_busy, eu_int8;
+    reg [7:0]  eu_she;
+    reg [2:0]  eu_u;
+    reg [8:0]  eu_i;
+    reg        e1_v, e2_v, e3_v, e4_v;
+    reg [8:0]  e1_i, e2_i, e3_i, e4_i;
+    reg signed [16:0] e2_p;
+    reg signed [15:0] e2_g;
+    reg signed [32:0] e3_p;
+    reg signed [17:0] e4_x;
+    always @(*) begin
+        ebuf_raddr = eu_int8 ? eu_i[8:2] : {1'b0, eu_i[8:3]};
+    end
+    reg [7:0] e1_byte;
+    reg [3:0] e1_nib;
+    always @(*) begin
+        e1_byte = ebuf_q[8 * e1_i[1:0] +: 8];
+        e1_nib  = ebuf_q[4 * e1_i[2:0] +: 4];
+    end
+    wire signed [8:0] eu_q = eu_int8 ? {e1_byte[7], e1_byte} : {{5{e1_nib[3]}}, e1_nib};
+    wire signed [18:0] eu_t = (e3_p >>> 14) >>> (eu_she[2:0] - 3'd7);           // she - 15 = she[2:0] - 7 (mod 8)
+    wire signed [18:0] eu_r = (eu_t + 19'sd1) >>> 1;
+    wire signed [47:0] eu_rc = clip_sym(eu_r, 17);
+    always @(posedge clk) begin
+        e1_v <= 1'b0;
+        if (reset) begin
+            eu_busy <= 1'b0; e2_v <= 1'b0; e3_v <= 1'b0; e4_v <= 1'b0;
+        end else begin
+            if (eu_go) begin eu_busy <= 1'b1; eu_i <= 0; end
+            else if (eu_busy && eu_i != 288) begin
+                e1_v <= 1'b1; e1_i <= eu_i; eu_i <= eu_i + 9'd1;
+            end
+            // e1: EBUF and the gains were read -> q * M, and the gain
+            e2_v <= e1_v; e2_i <= e1_i;
+            e2_p <= eu_q * $signed({1'b0, eu_M});
+            e2_g <= g_q[16 * e1_i[1:0] +: 16];
+            // e2 -> e3: * Ge
+            e3_v <= e2_v; e3_i <= e2_i;
+            e3_p <= mul0;
+            // e3 -> e4: >> she, clipped
+            e4_v <= e3_v; e4_i <= e3_i;
+            e4_x <= eu_rc[17:0];
+            if (e4_v && e4_i == 287) eu_busy <= 1'b0;
+        end
+    end
+
+    // ------------------------------------------------------------------
+    // AU: attention for one user. Scores come from the DP (keys pass); a
+    // softmax pass turns them into value weights; the DP sums the values
+    // (into SCB); a last pass scales the sums into XB.
+    // ------------------------------------------------------------------
+    reg signed [27:0] au_max [0:H-1];
+    reg signed [27:0] sc_hold [0:H-1];
+    reg [23:0] tot [0:H-1];
+    // scores, as the keys pass gives them: sc = raw * m >> (EK - e); EK in 5..9 (llm_int), so the
+    // shift is -6..13, and |sc| < 2^27
+    wire signed [17:0] au_raw = acc[0][17:0];                       // |q.k| <= 48 * 127 * 8
+    wire [3:0] au_m4 = res_ks[7:4];      // m = 16 + m4: raw * m as shifts and adds, no DSP
+    wire signed [23:0] au_raw_m = (au_raw <<< 4) + (au_m4[0] ? au_raw : 18'sd0) + (au_m4[1] ? (au_raw <<< 1) : 19'sd0)
+                                + (au_m4[2] ? (au_raw <<< 2) : 20'sd0) + (au_m4[3] ? (au_raw <<< 3) : 21'sd0);
+    wire signed [7:0]  au_ksh = EK - ($signed({4'b0, res_ks[3:0]}) - 8'sd4);
+    wire signed [27:0] au_rt = au_raw_m >>> (au_ksh[3:0] - 4'd1);
+    wire signed [27:0] au_sc = (au_ksh > 0) ? ((au_rt + 28'sd1) >>> 1) : ($signed({{4{au_raw_m[23]}}, au_raw_m}) <<< (-au_ksh[2:0]));
+    wire [2:0] au_h = res_h;
+    reg        au_we;
+    reg [7:0]  au_wa;
+    reg [215:0] au_wd;
+    always @(posedge clk) begin
+        au_we <= 1'b0;
+        if (res_v && dp_kind == K_SC) begin
+            sc_hold[au_h] <= au_sc;
+            if (res_t == 0 || au_sc > au_max[au_h]) au_max[au_h] <= au_sc;
+            if (au_h == 3'd5) begin
+                au_we <= 1'b1; au_wa <= res_t;
+                au_wd <= {vs_buf[res_t[0]], au_sc, sc_hold[4], sc_hold[3], sc_hold[2], sc_hold[1], sc_hold[0]};
+            end
+        end
+    end
+    // SCB's write port: the scores, or VACC in the values' pass
+    always @(*) begin
+        if (dp_kind == K_OUT) begin scb_we = d4_v; scb_waddr = {2'b0, d4_j}; scb_wdata = {24'd0, vacc_new}; end
+        else begin scb_we = au_we; scb_waddr = au_wa; scb_wdata = au_wd; end
+    end
+    // the softmax pass: t = 0..pos, 3 cycles a position; lane i does head 3i + c in cycle c
+    reg        sm_go, sm_busy;
+    reg [8:0]  sm_t;
+    reg [1:0]  sm_c;
+    reg        m1_v, m2_v, m3_v, m4_v, m5_v;
+    reg [7:0]  m1_t, m2_t, m3_t, m4_t, m5_t;
+    reg [1:0]  m1_c, m2_c, m3_c, m4_c, m5_c;
+    reg [16:0] m2_diff [0:1];
+    reg [7:0]  m2_vs [0:1], m3_vs [0:1], m4_vs [0:1];
+    reg [32:0] m3_dp [0:1];
+    reg [9:0]  m4_d [0:1];
+    reg [7:0]  sm_w [0:H-1];             // the position's weights
+    // the share: rshift(EXP2[d % 32], d / 32 + 3); 0 once the shift passes 11
+    function automatic [7:0] share_of(input [9:0] d);
+        reg [10:0] e;
+        reg [10:0] t;
+        begin
+            e = exp2_tab(d[4:0]);
+            t = e >> ({1'b0, d[9:5]} + 6'd2);
+            share_of = (d[9:5] > 5'd8) ? 8'd0 : ((t + 11'd1) >> 1);
+        end
+    endfunction
+    // the value weight: min(rshift(a * m, 5 + EV - e), 255); the shift is 9 + EV - vs[3:0] >= -3 (EV >= 3)
+    function automatic [7:0] vweight(input [7:0] a, input [7:0] vs);
+        reg [12:0] p, t;
+        reg signed [7:0] s;
+        reg [20:0] l;
+        reg [12:0] r;
+        begin
+            p = {a, 4'd0} + (vs[4] ? a : 8'd0) + (vs[5] ? {a, 1'b0} : 9'd0) + (vs[6] ? {a, 2'b0} : 10'd0)
+              + (vs[7] ? {a, 3'b0} : 11'd0);                       // a * (16 + vs[7:4]), no DSP
+            s = 8'sd5 + EV - ($signed({4'b0, vs[3:0]}) - 8'sd4);
+            t = (s > 13) ? 13'd0 : (p >> (s[3:0] - 4'd1));
+            l = {8'd0, p} << (-s[1:0]);
+            r = (s > 0) ? ((s > 13) ? 13'd0 : ((t + 13'd1) >> 1)) : ((|l[20:8]) ? 13'd255 : l[12:0]);
+            vweight = (|r[12:8]) ? 8'd255 : r[7:0];
+        end
+    endfunction
+    // lane i's operands for head 3i + c
+    reg signed [27:0] m1_max [0:1], m1_sc [0:1];
+    reg [7:0]  m1_vs [0:1];
+    reg [15:0] m2_kap [0:1];
+    reg [7:0]  m4_sh [0:1], m4_w [0:1];
+    always @(*) for (int i = 0; i < 2; i = i + 1) begin
+        m1_max[i] = au_max[3 * i]; m1_sc[i] = scb_q[28 * (3 * i) +: 28]; m1_vs[i] = scb_q[168 + 8 * (3 * i) +: 8];
+        m2_kap[i] = kap[3 * i];
+        for (int c = 1; c < 3; c = c + 1) begin
+            if (m1_c == c) begin
+                m1_max[i] = au_max[3 * i + c]; m1_sc[i] = scb_q[28 * (3 * i + c) +: 28]; m1_vs[i] = scb_q[168 + 8 * (3 * i + c) +: 8];
+            end
+            if (m2_c == c) m2_kap[i] = kap[3 * i + c];
+        end
+        m4_sh[i] = share_of(m4_d[i]);
+        m4_w[i]  = vweight(m4_sh[i], m4_vs[i]);
+    end
+    wire [28:0] m1_diff0 = m1_max[0] - m1_sc[0], m1_diff1 = m1_max[1] - m1_sc[1];
+    reg  [12:0] m3_r [0:1];                                       // rshift(dp, skap): dp < 2^33
+    reg  [23:0] m4_tot [0:1];
+    wire [23:0] m4_tsum [0:1];
+    assign m4_tsum[0] = m4_tot[0] + m4_sh[0];
+    assign m4_tsum[1] = m4_tot[1] + m4_sh[1];
+    always @(*) for (int i = 0; i < 2; i = i + 1) begin
+        m3_r[i] = ((m3_dp[i] >> (SKAP - 1)) + 33'd1) >> 1;
+        m4_tot[i] = tot[3 * i];
+        for (int c = 1; c < 3; c = c + 1) if (m4_c == c) m4_tot[i] = tot[3 * i + c];
+    end
+    always @(posedge clk) begin
+        m1_v <= 1'b0; a2b_we <= 1'b0;
+        if (reset) begin
+            sm_busy <= 1'b0; m2_v <= 1'b0; m3_v <= 1'b0; m4_v <= 1'b0; m5_v <= 1'b0;
+        end else begin
+            if (sm_go) begin
+                sm_busy <= 1'b1; sm_t <= 0; sm_c <= 0;
+                for (int i = 0; i < H; i = i + 1) tot[i] <= 0;
+            end else if (sm_busy && sm_t <= pos) begin
+                m1_v <= 1'b1; m1_t <= sm_t[7:0]; m1_c <= sm_c;
+                if (sm_c == 2) begin sm_c <= 0; sm_t <= sm_t + 9'd1; end else sm_c <= sm_c + 2'd1;
+            end
+            // m1: SCB[t] was read -> the distance to the largest, capped
+            m2_v <= m1_v; m2_t <= m1_t; m2_c <= m1_c;
+            // (the largest is at least the score: the difference is not negative)
+            m2_diff[0] <= (|m1_diff0[28:17]) ? DIFF_LIM : m1_diff0[16:0];
+            m2_diff[1] <= (|m1_diff1[28:17]) ? DIFF_LIM : m1_diff1[16:0];
+            m2_vs[0] <= m1_vs[0]; m2_vs[1] <= m1_vs[1];
+            // m2 -> m3: * kap
+            m3_v <= m2_v; m3_t <= m2_t; m3_c <= m2_c;
+            for (int i = 0; i < 2; i = i + 1) begin m3_dp[i] <= m2_diff[i] * m2_kap[i]; m3_vs[i] <= m2_vs[i]; end
+            // m3 -> m4: d = min(rshift(dp, skap), 1023)
+            m4_v <= m3_v; m4_t <= m3_t; m4_c <= m3_c;
+            for (int i = 0; i < 2; i = i + 1) begin
+                m4_d[i] <= (|m3_r[i][12:10]) ? 10'd1023 : m3_r[i][9:0];
+                m4_vs[i] <= m3_vs[i];
+            end
+            // m4 -> m5: the share, its total, and the value weight
+            m5_v <= m4_v; m5_t <= m4_t; m5_c <= m4_c;
+            for (int i = 0; i < 2; i = i + 1)
+                for (int c = 0; c < 3; c = c + 1) if (m4_c == c) begin
+                    if (m4_v) tot[3 * i + c] <= m4_tsum[i];
+                    sm_w[3 * i + c] <= m4_w[i];
+                end
+            // m5: a position's 6 weights are in
+            if (m5_v && m5_c == 2) begin
+                a2b_we <= 1'b1; a2b_waddr <= m5_t;
+                a2b_wdata <= {sm_w[5], sm_w[4], sm_w[3], sm_w[2], sm_w[1], sm_w[0]};
+            end
+            if (sm_busy && sm_t > pos && !m1_v && !m2_v && !m3_v && !m4_v && !m5_v) sm_busy <= 1'b0;
+        end
+    end
+    // the divisions (Go << 11) / tot, head by head, one bit a cycle
+    reg        dv_go, dv_busy;
+    reg [2:0]  dv_h;
+    reg [4:0]  dv_n;
+    reg [27:0] dv_rem, dv_num;
+    reg [20:0] dv_q;
+    reg [20:0] ro [0:H-1];
+    wire [27:0] dv_try = {dv_rem[26:0], dv_num[dv_n]};
+    wire        dv_bit = (dv_try >= {4'd0, tot[dv_h]});
+    always @(posedge clk) begin
+        if (reset) dv_busy <= 1'b0;
+        else if (dv_go) begin
+            dv_busy <= 1'b1; dv_h <= 0; dv_n <= 5'd27; dv_rem <= 0; dv_num <= {1'b0, go_[0], 11'd0}; dv_q <= 0;
+        end else if (dv_busy) begin
+            dv_rem <= dv_bit ? dv_try - {4'd0, tot[dv_h]} : dv_try;
+            dv_q <= {dv_q[19:0], dv_bit};
+            if (dv_n == 0) begin
+                ro[dv_h] <= {dv_q[19:0], dv_bit};
+                if (dv_h == H - 1) dv_busy <= 1'b0;
+                else begin
+                    dv_h <= dv_h + 3'd1; dv_n <= 5'd27; dv_rem <= 0; dv_q <= 0;
+                    for (int c = 0; c < H - 1; c = c + 1) if (dv_h == c) dv_num <= {1'b0, go_[c + 1], 11'd0};
+                end
+            end else dv_n <= dv_n - 5'd1;
+        end
+    end
+    // the output pass: u = clip(rshift(vacc * ro, so), 127), a value a cycle, into XB
+    reg        ao_go, ao_busy;
+    reg [5:0]  ao_j;
+    reg [2:0]  ao_l;                     // the lane (channel) of entry ao_j
+    reg [2:0]  ao_h, ao_c;               // the head of entry ao_j, and the entry within it
+    reg        o1_v, o2_v, o3_v;
+    reg [5:0]  o1_j, o2_j, o3_j;
+    reg [2:0]  o1_l, o2_l, o3_l;
+    reg [2:0]  o1_h;
+    reg signed [45:0] o2_p;
+    reg [7:0]  o3_b;
+    reg signed [23:0] o1_vacc;
+    always @(*) begin
+        o1_vacc = 0;
+        for (int k = 0; k < 8; k = k + 1) if (o1_l == k) o1_vacc = scb_q[24 * k +: 24];
+    end
+    reg [20:0] o1_ro;
+    always @(*) begin
+        o1_ro = 0;
+        for (int k = 0; k < H; k = k + 1) if (o1_h == k) o1_ro = ro[k];
+    end
+    wire signed [26:0] ao_t = o2_p >>> (SO - 1);
+    wire signed [26:0] ao_r = (ao_t + 27'sd1) >>> 1;
+    wire signed [47:0] ao_rc = clip_sym(ao_r, 7);
+    always @(posedge clk) begin
+        if (reset) begin ao_busy <= 1'b0; o1_v <= 1'b0; o2_v <= 1'b0; o3_v <= 1'b0; end
+        else begin
+            o1_v <= 1'b0;
+            if (ao_go) begin ao_busy <= 1'b1; ao_j <= 0; ao_l <= 0; ao_h <= 0; ao_c <= 0; end
+            else if (ao_busy && ao_j != 36) begin
+                o1_v <= 1'b1; o1_j <= ao_j; o1_l <= ao_l; o1_h <= ao_h;
+                ao_l <= ao_l + 3'd1;
+                if (ao_l == 3'd7) begin
+                    ao_j <= ao_j + 6'd1;
+                    ao_c <= (ao_c == 5) ? 3'd0 : ao_c + 3'd1;
+                    if (ao_c == 5) ao_h <= ao_h + 3'd1;
+                end
+            end
+            // A1: VACC[j] is read
+            o2_v <= o1_v; o2_j <= o1_j; o2_l <= o1_l;
+            o2_p <= o1_vacc * $signed({1'b0, o1_ro});
+            // A2: shift and clip
+            o3_v <= o2_v; o3_j <= o2_j; o3_l <= o2_l;
+            o3_b <= ao_rc[7:0];
+            if (ao_busy && ao_j == 36 && !o1_v && !o2_v && !o3_v) ao_busy <= 1'b0;
+        end
+    end
+    wire ao_write = o3_v;
+
+    // ------------------------------------------------------------------
+    // KW: this position's keys, values and scales, per user, to the SDRAM.
+    // Per user two runs: its key row (3 scale words, KVW 72..74, then the
+    // keys, 0..35) and its value row (36..71).
+    // ------------------------------------------------------------------
+    reg        kw_go, kw_busy;
+    reg [2:0]  kw_u;
+    reg [1:0]  kw_part;                  // 0 scales and keys, 1 values
+    reg [5:0]  kw_i;                     // word being written
+    reg        kw_wait;
+    wire [20:0] kv_base_u = A_KV + mulk({15'd0, kw_u, 3'd0} - {16'd0, kw_u, 1'b0} + layer, KV_BLOCK_W);
+    assign wr_data = kvw_q;
+    assign wr_be = 4'b1111;
+    wire [5:0] kw_n = kw_i + (wr_next ? 6'd1 : 6'd0);  // the word after the next one taken
+    always @(*) begin
+        kvw_raddr = kw_u * 128 + ((kw_part == 2'd1) ? 10'd36 + kw_n : (kw_n < 3) ? 10'd72 + kw_n : kw_n - 10'd3);
+    end
+    always @(posedge clk) begin
+        wr_go <= 1'b0;
+        if (reset) begin kw_busy <= 1'b0; kw_wait <= 1'b0; end
+        else begin
+            if (kw_go) begin kw_busy <= 1'b1; kw_u <= 0; kw_part <= 0; kw_i <= 0; kw_wait <= 1'b0; end
+            else if (kw_busy) begin
+                if (wr_next) kw_i <= kw_i + 6'd1;
+                if (!kw_wait && !sd_busy && !rd_go) begin
+                    // kvw_q already holds word 0 of this part (its address has been kw_i = 0 since)
+                    wr_go <= 1'b1; kw_wait <= 1'b1; kw_i <= 0;
+                    wr_addr <= kv_base_u + (kw_part == 2'd0 ? mulk(pos, KV_KROW_W) : KV_V_OFF + mulk(pos, 36));
+                    wr_len  <= (kw_part == 2'd0) ? KV_KROW_W : 19'd36;
+                end else if (kw_wait && !wr_go && !sd_busy) begin
+                    kw_wait <= 1'b0; kw_i <= 0;
+                    if (kw_part == 2'd1) begin
+                        kw_part <= 0;
+                        if (kw_u == U - 1) kw_busy <= 1'b0; else kw_u <= kw_u + 3'd1;
+                    end else kw_part <= kw_part + 2'd1;
+                end
+            end
+        end
+    end
+
+    // ------------------------------------------------------------------
+    // reads shared between units
+    // ------------------------------------------------------------------
+    always @(*) begin
+        // RES: the norm (NU), or the PP (read at Q1, used at Q1b)
+        res_raddr  = (nu_state == 3'd3) ? nu_u * 36 + nu_w : (q1_u * 36 + pp_row[8:3]);
+        // DP-side reads
+        qb_raddr   = au_u * 36 + d0_j;
+        scb_raddr  = ao_busy ? {2'b0, ao_j} : (dp_kind == K_OUT) ? {2'b0, d3_j} : sm_t[7:0];
+        a2b_raddr  = d0_t;
+    end
+
+    // ------------------------------------------------------------------
+    // SQ: the program of one position
+    // ------------------------------------------------------------------
+    localparam Q_IDLE = 6'd0, Q_PLEN = 6'd1, Q_TOK0 = 6'd2, Q_ROT = 6'd3, Q_FHDR = 6'd4, Q_GE = 6'd5,
+               Q_EMBM = 6'd6, Q_EMB = 6'd7, Q_EMBRUN = 6'd8, Q_HDR = 6'd9, Q_G1 = 6'd10, Q_N1 = 6'd11,
+               Q_CK = 6'd12, Q_CQ = 6'd13, Q_KG = 6'd14, Q_QKV = 6'd15, Q_KW = 6'd16,
+               Q_KEYS = 6'd18, Q_SM = 6'd19, Q_VALS = 6'd20, Q_AO = 6'd21, Q_WO = 6'd22, Q_G2 = 6'd23,
+               Q_N2 = 6'd24, Q_W13 = 6'd25, Q_W2 = 6'd26, Q_G3 = 6'd27, Q_N3 = 6'd28, Q_CLSC = 6'd29,
+               Q_CLSR = 6'd30, Q_NEXT = 6'd31, Q_NEXTW = 6'd32;
+    reg [5:0]  q_state;
+    reg        q_issued;                 // this state's stream (or job) has been started
+    reg [2:0]  q_u;                      // user, where a state loops over users
+    wire       q_idle = !dp_busy && !pp_busy && !hj_busy && !nu_busy && !nu_go && !eu_busy && !eu_go
+                     && !sm_busy && !sm_go && !dv_busy && !dv_go && !ao_busy && !ao_go && !kw_busy && !kw_go;
+    wire       q_ready = q_issued && sr_done && !rd_go && !sr_flush && q_idle;
+    wire [7:0] q_cb = 8'd16 * ({5'd0, layer} + 8'd1);
+    // where user q_u's word's row is
+    wire [12:0] q_tok = tok[q_u];
+    wire        q_common = (q_tok < COMMON);
+    wire [12:0] q_r = q_common ? q_tok : q_tok - COMMON;
+    wire [20:0] q_chunk = q_common ? A_CLS_C + mulk(q_r[11:10], CLSC_CHUNK_W) : A_CLS_R + mulk(q_r[11:10], CLSR_CHUNK_W);
+    wire [8:0]  q_mw = q_common ? (q_r[11:10] == CLSC_LAST ? CLSC_LAST_MW : 256) : (q_r[11:10] == CLSR_LAST ? CLSR_LAST_MW : 256);
+    wire [20:0] q_kvbase = A_KV + mulk({15'd0, q_u, 3'd0} - {16'd0, q_u, 1'b0} + layer, KV_BLOCK_W);
+    wire [20:0] q_pos1 = pos + 21'd1;
+    task automatic issue(input [3:0] mode, input [20:0] a, input [18:0] n);
+        begin
+            rd_go <= 1'b1; rd_addr <= a; rd_len <= n; sr_mode <= mode; q_issued <= 1'b1;
+        end
+    endtask
+    task automatic matrix(input [12:0] rows, input [6:0] rw, input int8, input region, input [2:0] mode);
+        begin
+            mat_rows <= rows; mat_rw <= rw; dp_int8 <= int8; dp_region <= region;
+            dp_kind <= K_MAT; pp_mode <= mode;
+        end
+    endtask
+    task automatic mark(input [7:0] id);
+        begin ckpt <= 1'b1; ckpt_id <= id; ckpt_pos <= pos; end
+    endtask
+    always @(posedge clk) begin
+        rd_go <= 1'b0; nu_go <= 1'b0; eu_go <= 1'b0; sm_go <= 1'b0; dv_go <= 1'b0; ao_go <= 1'b0; kw_go <= 1'b0;
+        ckpt <= 1'b0; tok_valid <= 1'b0;
+        if (reset) begin
+            q_state <= Q_IDLE; running <= 1'b0; q_issued <= 1'b0; sr_mode <= SR_NONE;
+        end else case (q_state)
+            Q_IDLE: if (start) begin
+                running <= 1'b1; steps <= nsteps; pos <= 0; q_issued <= 1'b0; q_state <= Q_PLEN;
+            end
+            Q_PLEN: if (!q_issued) begin if (!sd_busy) issue(SR_PLEN, A_PLEN, 4); end
+                    else if (q_ready) begin q_issued <= 1'b0; q_u <= 0; q_state <= Q_TOK0; end
+            Q_TOK0: if (!q_issued) begin
+                        if (!sd_busy) begin au_u <= q_u; sr_prompt_half <= 0; issue(SR_PROMPT, A_PROMPT + q_u * 128, 1); end
+                    end else if (q_ready) begin
+                        q_issued <= 1'b0; tok[q_u] <= sr_prompt_row;
+                        if (q_u == U - 1) q_state <= Q_ROT; else q_u <= q_u + 3'd1;
+                    end
+            // ---- one position
+            Q_ROT: if (!q_issued) begin if (!sd_busy) issue(SR_ROT, A_ROT + mulk(pos, 24), 24); end
+                   else if (q_ready) begin q_issued <= 1'b0; q_state <= Q_FHDR; end
+            Q_FHDR: if (!q_issued) begin if (!sd_busy) issue(SR_FHDR, A_HDR, 4); end
+                    else if (q_ready) begin q_issued <= 1'b0; q_state <= Q_GE; end
+            Q_GE: if (!q_issued) begin if (!sd_busy) issue(SR_G, A_GE, 144); end
+                  else if (q_ready) begin q_issued <= 1'b0; q_u <= 0; q_state <= Q_EMBM; end
+            Q_EMBM: if (!q_issued) begin
+                        if (!sd_busy) begin sr_m_byte <= q_r[1:0]; issue(SR_EMBM, q_chunk + q_r[9:2], 1); end
+                    end else if (q_ready) begin q_issued <= 1'b0; q_state <= Q_EMB; end
+            Q_EMB: if (!q_issued) begin
+                       if (!sd_busy) begin
+                           sr_emb8 <= q_common;
+                           issue(SR_EMB, q_chunk + q_mw + (q_common ? mulk(q_r[9:0], 72) : mulk(q_r[9:0], 36)), q_common ? 72 : 36);
+                       end
+                   end else if (q_ready) begin
+                       q_issued <= 1'b0; eu_go <= 1'b1; eu_u <= q_u; eu_int8 <= q_common;
+                       eu_she <= q_common ? shec : sher; q_state <= Q_EMBRUN;
+                   end
+            Q_EMBRUN: if (!eu_go && !eu_busy && !(e1_v || e2_v || e3_v || e4_v || sq_v)) begin
+                          if (q_u == U - 1) begin
+                              mark(8'd1); layer <= 0; lbase <= A_LAYER0; q_state <= Q_HDR;
+                          end else begin q_u <= q_u + 3'd1; q_state <= Q_EMBM; end
+                      end
+            // ---- a layer
+            Q_HDR: if (!q_issued) begin if (!sd_busy) issue(SR_HDR, lbase + O_HDR, 8); end
+                   else if (q_ready) begin q_issued <= 1'b0; q_state <= Q_G1; end
+            Q_G1: if (!q_issued) begin if (!sd_busy) issue(SR_G, lbase + O_G1, 144); end
+                  else if (q_ready) begin q_issued <= 1'b0; nu_go <= 1'b1; nu_s2 <= n1s2; q_state <= Q_N1; end
+            Q_N1: if (!nu_go && !nu_busy && !n4_v) begin mark(q_cb); q_state <= Q_CK; end
+            Q_CK: if (!q_issued) begin if (!sd_busy) issue(SR_CK, lbase + O_CK, 144); end
+                  else if (q_ready) begin q_issued <= 1'b0; q_state <= Q_CQ; end
+            Q_CQ: if (!q_issued) begin if (!sd_busy) issue(SR_CQ, lbase + O_CQ, 144); end
+                  else if (q_ready) begin
+                      q_issued <= 1'b0; q_state <= Q_KG;
+                      matrix(13'd864, 7'd36, 1'b0, 1'b0, P_QKV);
+                  end
+            Q_KG: if (!q_issued) begin if (!sd_busy) issue(SR_KG, lbase + O_KAP, 8); end
+                  else if (q_ready) begin q_issued <= 1'b0; q_state <= Q_QKV; end
+            Q_QKV: if (!q_issued) begin if (!sd_busy) issue(SR_MAT, lbase + O_QKV, W_QKV); end
+                   else if (q_ready) begin
+                       q_issued <= 1'b0; mark(q_cb + 8'd1); kw_go <= 1'b1; q_state <= Q_KW;
+                   end
+            Q_KW: if (!kw_go && !kw_busy) begin q_u <= 0; dp_kind <= K_SC; dp_int8 <= 1'b0; q_state <= Q_KEYS; end
+            // ---- attention, user by user
+            Q_KEYS: if (!q_issued) begin
+                        if (!sd_busy) begin au_u <= q_u; issue(SR_K, q_kvbase, mulk(q_pos1, KV_KROW_W)); end
+                    end
+                    else if (q_ready) begin q_issued <= 1'b0; sm_go <= 1'b1; q_state <= Q_SM; end
+            Q_SM: if (!sm_go && !sm_busy) begin dv_go <= 1'b1; dp_kind <= K_OUT; q_state <= Q_VALS; end
+            Q_VALS: if (!q_issued) begin if (!sd_busy) issue(SR_V, q_kvbase + KV_V_OFF, mulk(q_pos1, 36)); end
+                    else if (q_ready) begin q_issued <= 1'b0; ao_go <= 1'b1; q_state <= Q_AO; end
+            Q_AO: if (!ao_go && !ao_busy) begin
+                      if (q_u == U - 1) begin
+                          mark(q_cb + 8'd2); q_state <= Q_WO;
+                          matrix(13'd288, 7'd36, 1'b0, 1'b0, P_RES); layer_w2 <= 1'b0;
+                      end else begin q_u <= q_u + 3'd1; dp_kind <= K_SC; q_state <= Q_KEYS; end
+                  end
+            Q_WO: if (!q_issued) begin if (!sd_busy) issue(SR_MAT, lbase + O_WO, W_WO); end
+                  else if (q_ready) begin q_issued <= 1'b0; mark(q_cb + 8'd3); q_state <= Q_G2; end
+            Q_G2: if (!q_issued) begin if (!sd_busy) issue(SR_G, lbase + O_G2, 144); end
+                  else if (q_ready) begin q_issued <= 1'b0; nu_go <= 1'b1; nu_s2 <= n2s2; q_state <= Q_N2; end
+            Q_N2: if (!nu_go && !nu_busy && !n4_v) begin
+                      mark(q_cb + 8'd4); q_state <= Q_W13; matrix(13'd1536, 7'd36, 1'b0, 1'b0, P_W13);
+                  end
+            Q_W13: if (!q_issued) begin if (!sd_busy) issue(SR_MAT, lbase + O_W13, W_W13); end
+                   else if (q_ready) begin
+                       q_issued <= 1'b0; mark(q_cb + 8'd5); q_state <= Q_W2;
+                       matrix(13'd288, 7'd96, 1'b0, 1'b1, P_RES); layer_w2 <= 1'b1;
+                   end
+            Q_W2: if (!q_issued) begin if (!sd_busy) issue(SR_MAT, lbase + O_W2, W_W2); end
+                  else if (q_ready) begin
+                      q_issued <= 1'b0; mark(q_cb + 8'd6);
+                      if (layer == 5) q_state <= Q_G3;
+                      else begin layer <= layer + 3'd1; lbase <= lbase + LAYER_W; q_state <= Q_HDR; end
+                  end
+            // ---- the word scores
+            Q_G3: if (!q_issued) begin if (!sd_busy) issue(SR_G, A_G3, 144); end
+                  else if (q_ready) begin q_issued <= 1'b0; nu_go <= 1'b1; nu_s2 <= n3s2; q_state <= Q_N3; end
+            Q_N3: if (!nu_go && !nu_busy && !n4_v) begin
+                      mark(8'd112); q_state <= Q_CLSC; matrix(13'd3584, 7'd72, 1'b1, 1'b0, P_CLS);
+                      pp_sh <= shc; pp_base <= 0;
+                  end
+            Q_CLSC: if (!q_issued) begin if (!sd_busy) issue(SR_MAT, A_CLS_C, W_CLSC); end
+                    else if (q_ready) begin
+                        q_issued <= 1'b0; q_state <= Q_CLSR;
+                        matrix(13'd3416, 7'd36, 1'b0, 1'b0, P_CLS); pp_sh <= shr; pp_base <= COMMON;
+                    end
+            Q_CLSR: if (!q_issued) begin if (!sd_busy) issue(SR_MAT, A_CLS_R, W_CLSR); end
+                    else if (q_ready) begin q_issued <= 1'b0; mark(8'd113); q_u <= 0; q_state <= Q_NEXT; end
+            // ---- each user's next word: its prompt's, or the likeliest
+            Q_NEXT: if (pos + 9'd1 < plen[q_u]) begin
+                        if (!q_issued) begin
+                            if (!sd_busy) begin
+                                au_u <= q_u; sr_prompt_half <= pos[0] ? 2'd0 : 2'd1;
+                                issue(SR_PROMPT, A_PROMPT + q_u * 128 + ((pos + 9'd1) >> 1), 1);
+                            end
+                        end else if (q_ready) begin q_issued <= 1'b0; tok[q_u] <= sr_prompt_row; q_state <= Q_NEXTW; end
+                    end else begin tok[q_u] <= arg[q_u]; q_state <= Q_NEXTW; end
+            Q_NEXTW: begin
+                tok_valid <= 1'b1; tok_user <= q_u; tok_row <= tok[q_u]; tok_pos <= pos;
+                if (q_u == U - 1) begin
+                    if (pos + 8'd1 == steps) begin running <= 1'b0; q_state <= Q_IDLE; end
+                    else begin pos <= pos + 8'd1; q_state <= Q_ROT; end
+                    q_u <= 0;
+                end else begin q_u <= q_u + 3'd1; q_state <= Q_NEXT; end
+            end
+            default: q_state <= Q_IDLE;
+        endcase
+    end
+endmodule

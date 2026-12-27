@@ -87,4 +87,5 @@ sim_mlc
 sim_stream
 sim_l1
 sim_wide
+sim_llm_sdram
 oss_build/board/
