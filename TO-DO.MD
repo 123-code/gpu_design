@@ -169,7 +169,7 @@ the simulated chip (`make sim-llm`). Next:
    its half into the peer's shared memory (DSMEM) and a CBAR, then copying it
    into its data memory. Worth it for big layers; the exchange costs a few
    hundred cycles per layer.
-7. **ASIC numbers.** `asic/sky130/` places and routes one module on
+8. **ASIC numbers.** `asic/sky130/` places and routes one module on
    SkyWater 130 with open tools (`make sky130`). One core: 1.44 x 1.44 mm,
    ~69 MHz, 136 mW at 100 MHz, 0 route violations, but its memories are
    flip-flops. Next there: SRAM macros for the shared memory, pins placed after
