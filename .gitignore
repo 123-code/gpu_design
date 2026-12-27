@@ -89,3 +89,7 @@ sim_l1
 sim_wide
 sim_llm_sdram
 oss_build/board/
+
+# sky130 flow: installed tools and run outputs (asic/sky130/setup.sh, run.sh)
+asic/sky130/tools/
+asic/sky130/runs/

@@ -1,0 +1,44 @@
+# one compute core (core.sv, -set BLOCK_DIM 8), sky130_fd_sc_hd, typical corner, 10 ns clock target
+# repo commit 378d189, 2026-12-27; 4 threads
+
+## stages
+### 03:28:50 floorplan
+### 03:28:51 global placement
+### 03:31:33 repair design
+### 03:31:47 detailed placement
+### 03:31:56 cts
+### 03:32:08 repair timing
+### 03:32:29 global route
+### 03:52:28 global route
+### 03:53:01 detailed route
+### 04:52:42 reports
+### 04:52:55 done
+(detailed routing first ran 03:32:57-03:50, cut off by a container restart, then again from 4_cts.odb)
+
+## timing, ns (setup worst slack, then hold worst slack where reported, then setup TNS)
+after placement              WS -5.27   TNS -377.69
+after clock tree + repair    WS -3.99   WS 0.20   TNS -264.43
+after global route           WS -4.58   WS 0.20   TNS -330.24
+final (detailed route)       WS -4.44   WS 0.18   TNS -309.12
+
+## detailed-route violations after each pass
+102232 46336 45297 9761 2987 1416 1021 728 567 318 230 154 116 112 100 85 85 333 88 22 22 8 5 5 5 5 0 
+
+## antenna repair
+[INFO GRT-0012] Found 705 antenna violations.
+[INFO GRT-0012] Found 95 antenna violations.
+[INFO GRT-0012] Found 13 antenna violations.
+
+## area
+Design area 945389 u^2 47% utilization.
+Design area 984166 u^2 49% utilization.
+DIEAREA ( 0 0 ) ( 1441525 1441525 ) ;
+
+## peak memory
+peak = 6911.95 (MB)
+
+## re-checks with the committed scripts (asic/sky130, after commit 5968fd6)
+synth.sh core 10 -set BLOCK_DIM 8: 71,351 cells, 909,311 um2, 17,084 flip-flops
+  (this run: 71,328 / 909,330 / 17,083; the RTL is the same)
+run.sh copy_engine 10 45: 533 cells, 6,380 um2 at 48%, 0 route violations,
+  setup slack +5.38 ns, hold +0.20 ns, 2.1 mW, 68 s; FROM_CTS=1 re-route 59 s
