@@ -83,7 +83,9 @@ def matmul(a, b):
 
 # ---------------------------------------------------------------- tables (fixed, in the image)
 
-RSQRT = np.array([round(2 ** 19 / max(m, 1) ** .5) for m in range(256)], I64)      # 17 bits
+# 17 bits, as the RTL's table: m <= 16 (a sum of squares of 16 or less: a vector of near zeros) would need
+# up to 20, and takes 2^17 - 1
+RSQRT = np.array([min(round(2 ** 19 / max(m, 1) ** .5), (1 << 17) - 1) for m in range(256)], I64)
 EXP2 = np.array([round(2040 * 2 ** (-j / 32)) for j in range(32)], I64)            # 255 * 8 * 2^(-j/32)
 RECIP = np.array([round(2 ** 16 / m) if m >= 16 else 0 for m in range(32)], I64)    # mantissas 16..31
 SILU = np.array([round((g / 32) / (1 + np.exp(-g / 32)) * 1024) for g in range(-512, 512)], I64)
