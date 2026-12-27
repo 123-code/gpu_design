@@ -109,7 +109,10 @@ module llm_sdram #(
     reg        more;                     // another burst after the one at ptr
     wire [20:0] nxt = ptr + 21'd4;
     wire       row_end = &ptr[7:2];       // the burst at ptr is the last of its row
-    wire       last_burst = (ptr[20:2] == last[20:2]);
+    // the burst at ptr is the run's last, and the next burst's words: registered (ptr changes at
+    // slot 0, last in S_WAIT's first cycle; both are read at the next slot 0, 3 or more cycles on)
+    reg        last_burst;
+    reg [3:0]  bmask_nx;
 
     // write data: beat k of the burst at ptr goes out k cycles after its WRITE.
     // wr_next: the word on wr_data is taken in this cycle (the WRITE's own beat,
@@ -130,7 +133,11 @@ module llm_sdram #(
     reg [3:0]  bmask, wmask;             // the burst at ptr's words; the one being written's
     reg [3:0]  bmask_pre;                // in_run(ptr, first, last), a cycle late (valid in S_WAIT's last cycle)
     reg [18:0] run_n;                    // the run's length; last is worked out from it in S_WAIT
-    always @(posedge clk) bmask_pre <= in_run(ptr, first, last);
+    always @(posedge clk) begin
+        bmask_pre <= in_run(ptr, first, last);
+        bmask_nx  <= in_run(nxt, first, last);
+        last_burst <= (ptr[20:2] == last[20:2]);
+    end
     wire       w_beat0 = (state == S_RUN) && (slot == 2'd0) && we_run && bmask[0];
     // wr_next is a register: the same function of the state as w_beat0 || (wactive && wmask[wbeat]),
     // worked out a cycle ahead (checked against that in simulation), so the engine's and the
@@ -254,7 +261,7 @@ module llm_sdram #(
                         sdram_addr <= {row_end || last_burst || owed == 4'd8, 2'b00, ptr[7:0]};
                         more       <= !last_burst && owed != 4'd8;
                         open       <= !(row_end || last_burst || owed == 4'd8);
-                        bmask <= in_run(nxt, first, last); wmask <= bmask;
+                        bmask <= bmask_nx; wmask <= bmask;
                         if (we_run) begin
                             // beat 0 now, with the command
                             wactive <= 1'b1; wbeat <= 2'd1; wword <= ptr + 21'd1;
