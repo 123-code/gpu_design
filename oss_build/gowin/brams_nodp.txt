@@ -2,7 +2,9 @@
 # minus the true-dual-port DP block (nextpnr-himbaechel cannot place it).
 ram block $__GOWIN_SP_ {
 	abits 14;
-	widths 1 2 4 9 18 36 per_port;
+	# no 36: SDP does that width in as many blocks, and nextpnr 0.11 reports
+	# hold violations on 36-bit SPs that are not there
+	widths 1 2 4 9 18 per_port;
 	cost 128;
 	byte 9;
 	init no_undef;

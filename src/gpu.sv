@@ -17,7 +17,8 @@ module gpu #(
     parameter TC_ENABLE   = 1,
     parameter TC_KINDS    = 5'b11111,
     parameter TMA_ENABLE  = 1,
-    parameter GMEM_ENABLE = 1
+    parameter GMEM_ENABLE = 1,
+    parameter STREAM_ENABLE = 1  // weight-streaming engine (needs GMEM_ENABLE)
 ) (
     input wire clk,//clock input
     input wire reset,//reset signal, clears internal states to 0
@@ -67,6 +68,12 @@ module gpu #(
     input  wire        g1_rvalid,
     input  wire [31:0] g1_rdata,
     input  wire        g1_done,
+    // The weight-streaming engine's port (sdram_ctrl's streaming reads)
+    output wire        s_req,
+    output wire [20:0] s_addr,
+    input  wire        s_take,
+    input  wire        s_valid,
+    input  wire [31:0] s_data,
     output wire       emit_valid,
     output wire [7:0] emit_data,
     input  wire       emit_ready,
@@ -161,6 +168,26 @@ module gpu #(
     );
 
 
+    // ---- the weight-streaming engine, one for both cores ----
+    wire [1:0]  sm_start, sm_busy, sm_rd_req, sm_rd_gnt, sm_wr_hold, sm_we;
+    wire [12:0] sm_desc_0, sm_desc_1, sm_rd_addr, sm_waddr;
+    wire [7:0]  sm_wdata;
+    generate if (STREAM_ENABLE && GMEM_ENABLE) begin : smg
+        stream_engine u_stream (
+            .clk(clk), .reset(reset),
+            .start(sm_start), .desc_p({sm_desc_1, sm_desc_0}), .busy(sm_busy),
+            .rd_req(sm_rd_req), .rd_addr(sm_rd_addr), .rd_gnt(sm_rd_gnt),
+            .rd_data_p({mem_rdata_1, mem_rdata}),
+            .wr_hold(sm_wr_hold), .we(sm_we), .waddr(sm_waddr), .wdata(sm_wdata),
+            .s_req(s_req), .s_addr(s_addr), .s_take(s_take), .s_valid(s_valid), .s_data(s_data)
+        );
+    end else begin : nosm
+        // SMV does nothing and SWAIT never waits
+        assign sm_busy = 2'b00; assign sm_rd_req = 2'b00; assign sm_rd_addr = 13'd0;
+        assign sm_wr_hold = 2'b00; assign sm_we = 2'b00; assign sm_waddr = 13'd0;
+        assign sm_wdata = 8'd0; assign s_req = 1'b0; assign s_addr = 21'd0;
+    end endgenerate
+
     // Per-core emit handshakes, arbitrated onto the single UART (FSM below)
     wire       c0_emit_valid, c1_emit_valid;
     wire [7:0] c0_emit_data,  c1_emit_data;
@@ -192,6 +219,9 @@ module gpu #(
 
         .g_req(g0_req), .g_we(g0_we), .g_addr(g0_addr), .g_wdata(g0_wdata), .g_wbe(g0_wbe),
         .g_ack(g0_ack), .g_rvalid(g0_rvalid), .g_rdata(g0_rdata), .g_done(g0_done),
+        .sm_start(sm_start[0]), .sm_desc(sm_desc_0), .sm_busy(sm_busy[0]),
+        .sm_rd_req(sm_rd_req[0]), .sm_rd_addr(sm_rd_addr), .sm_rd_gnt(sm_rd_gnt[0]),
+        .sm_wr_hold(sm_wr_hold[0]), .sm_we(sm_we[0]), .sm_waddr(sm_waddr), .sm_wdata(sm_wdata),
         // Expose the result to the top level
         .result(result),
         .debug_core_state(debug_core_state),
@@ -236,6 +266,9 @@ module gpu #(
         .current_instruction(current_instruction_1),
         .g_req(g1_req), .g_we(g1_we), .g_addr(g1_addr), .g_wdata(g1_wdata), .g_wbe(g1_wbe),
         .g_ack(g1_ack), .g_rvalid(g1_rvalid), .g_rdata(g1_rdata), .g_done(g1_done),
+        .sm_start(sm_start[1]), .sm_desc(sm_desc_1), .sm_busy(sm_busy[1]),
+        .sm_rd_req(sm_rd_req[1]), .sm_rd_addr(sm_rd_addr), .sm_rd_gnt(sm_rd_gnt[1]),
+        .sm_wr_hold(sm_wr_hold[1]), .sm_we(sm_we[1]), .sm_waddr(sm_waddr), .sm_wdata(sm_wdata),
         .result(),
         .debug_core_state(),
         .mem_raddr(mem_raddr_1),

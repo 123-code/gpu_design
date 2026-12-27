@@ -3,6 +3,7 @@
 # and print nextpnr's real utilisation and Fmax.
 #
 #   bash oss_build/build_board.sh                 # the default board subset
+#   bash oss_build/build_board.sh stream          # the streaming board
 #   bash oss_build/build_board.sh <name> <yosys chparam settings for top...>
 #   PACK=1 bash oss_build/build_board.sh          # also write oss_build/<name>.fs
 #
@@ -14,14 +15,17 @@
 # SDRAM's O_sdram_* / IO_sdram_dq pins need no constraints: nextpnr places
 # them from apicula's system-in-package pin map.
 #
-# Tools. A recent yosys (OSS CAD Suite) does everything in one pass. Older
-# yosys (< 0.40) does not infer Gowin DSPs and emits BRAM cells nextpnr
-# rejects; set Y71=<path to yowasp-yosys> to run yosys 0.71 for everything
-# before LUT mapping and the system yosys for ABC (the YoWASP ABC crashes in
-# some sandboxes). NEXTPNR defaults to nextpnr-himbaechel.
+# Tools. A recent yosys does everything in one pass: the OSS CAD Suite's, or
+# YOSYS=yowasp-yosys from PyPI. Not 0.72, which dies in fsm_extract on this
+# design; 0.71 is fine. Older yosys (< 0.40) does not infer Gowin DSPs and
+# emits BRAM cells nextpnr rejects; set Y71=<path to yowasp-yosys> to run
+# yosys 0.71 for everything before LUT mapping and the system yosys for ABC
+# (the YoWASP ABC crashes in some sandboxes), which takes a few more LUTs.
+# NEXTPNR defaults to nextpnr-himbaechel (PyPI: yowasp-nextpnr-himbaechel-gowin).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 if [ -n "${OSS_CAD_SUITE:-}" ]; then source "$OSS_CAD_SUITE/environment"; fi
+YOSYS="${YOSYS:-yosys}"
 NEXTPNR="${NEXTPNR:-nextpnr-himbaechel}"
 FREQ="${FREQ:-54}"
 
@@ -32,6 +36,13 @@ if [ "$name" = "board" ] && [ $# -eq 0 ]; then
     # memory, clusters. No global memory / L1 / SDRAM, no link, no host CPU.
     set -- -set WARPS_PER_CORE 1 -set THREADS_PER_BLOCK 4 -set BLOCK_DIM 4 \
            -set TC_KINDS 17 -set GMEM_ENABLE 0 -set LINK_ENABLE 0 -set HOST_CPU 0
+elif [ "$name" = "stream" ] && [ $# -eq 0 ]; then
+    # The streaming board: global memory, the L1s and the weight-streaming
+    # engine (graph_compiler --stream) instead of the tensor core and TMA.
+    # 2 cores x 1 warp x 2 lanes: the engine does the arithmetic, and with 4
+    # lanes it does not place. test/cfg_stream.v simulates this configuration.
+    set -- -set WARPS_PER_CORE 1 -set THREADS_PER_BLOCK 2 -set BLOCK_DIM 2 \
+           -set TC_ENABLE 0 -set TMA_ENABLE 0 -set LINK_ENABLE 0 -set HOST_CPU 0
 fi
 params="$*"
 defs="-DSYNTH"
@@ -53,7 +64,7 @@ mem="memory_libmap -lib +/gowin/lutrams.txt -lib oss_build/gowin/brams_nodp.txt
 
 echo "=== synth: $name ($params)"
 if [ -z "${Y71:-}" ]; then
-    yosys -q -l "$out/$name.synth.log" -p "
+    "$YOSYS" -q -l "$out/$name.synth.log" -p "
       $front
       synth_gowin -top top -run begin:map_ram
       $mem
@@ -67,10 +78,13 @@ else
       synth_gowin -family gw2a -top top -run map_ffram:map_luts
       blackbox =A:whitebox
       write_json $out/$name.pre.json"
+    # abc -lut 4, no wider LUTs: with this flow's cell mapping, nextpnr puts
+    # extra LUTs in front of their muxes, and the default board goes from 75%
+    # of the chip to 103%.
     yosys -q -l "$out/$name.synth.log" -p "
       read_json $out/$name.pre.json
       hierarchy -top top
-      abc -lut 4:8
+      abc -lut 4
       clean
       techmap -map oss_build/gowin/cells_map.v
       opt_lut_ins -tech gowin

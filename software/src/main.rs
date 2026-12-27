@@ -153,6 +153,10 @@ fn encode(toks: &[String], pc: u16, labels: &HashMap<String, u16>) -> Vec<u16> {
         // D (4x8) lands in TMEM tiles tile and tile+1. MACL rd field = 3.
         "MMA2" => vec![w(0b0110, 3, reg(&toks[1]),
                         ((imm(&toks[4]) & 1) << 5) | ((imm(&toks[3]) & 3) << 3) | (reg(&toks[2]) & 7))],
+        // SMV Rs : start the weight-streaming engine on the 16-byte descriptor
+        // at data-memory address Rs (src/stream_engine.sv has the format).
+        // Does not wait. MACL rd field = 4.
+        "SMV" => vec![w(0b0110, 4, reg(&toks[1]), 0)],
         // TLD Rd, #col, #half : Rd = low (0) / high (1) 16 bits of this lane's
         // row of TMEM column col (0..15). MAC opcode, rs field = 1.
         "TLD" => vec![w(0b0111, reg(&toks[1]), 1,
@@ -184,6 +188,10 @@ fn encode(toks: &[String], pc: u16, labels: &HashMap<String, u16>) -> Vec<u16> {
         // aligned). rd field 0b011.
         "TMAG" => vec![w(0b1001, 0b011, reg(&toks[1]),
                         ((imm(&toks[3]) & 7) << 3) | (reg(&toks[2]) & 7))],
+        // GPAGE Rs : this lane's global addresses (LDG, STG, TMAG) become
+        // Rs * 65536 + register, so a kernel reaches all 8 MB. Page 0 at the
+        // start of a block. ADDB opcode, rd field 0b001.
+        "GPAGE" => vec![w(0b1001, 0b001, reg(&toks[1]), 0)],
         // STR Rdata,[Raddr]  ->  addr in [8:6], data in [2:0]
         "STR" => vec![w(0b1011, 0, reg(&toks[2]), reg(&toks[1]) & 7)],
         // STS Rt,[Rs] : shared halfword at byte address Rs = Rt. STR with the
@@ -202,6 +210,8 @@ fn encode(toks: &[String], pc: u16, labels: &HashMap<String, u16>) -> Vec<u16> {
         "BAR" => vec![0xF002],
         // TMAWAIT: park until every TMA this core issued has landed.
         "TMAWAIT" => vec![0xF004],
+        // SWAIT: park until this core's SMV has finished.
+        "SWAIT" => vec![0xF010],
         // CBAR: barrier across both blocks of a cluster pair (BAR outside one).
         "CBAR" => vec![0xF008],
 

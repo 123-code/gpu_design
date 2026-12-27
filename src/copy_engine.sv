@@ -44,7 +44,7 @@ module copy_engine #(
     input  wire [3:0]           nwords,      // 1..8
     input  wire                 hold,        // tensor core is reading shared memory
     input  wire                 src_global,  // TMAG: src is a global byte address
-    input  wire [15:0]          gsrc,
+    input  wire [22:0]          gsrc,
     output wire                 busy,
 
     // global-memory port (line reads)
@@ -78,14 +78,14 @@ module copy_engine #(
     reg [7:0]           pend_word;
     reg                 wr_ok;               // write port drained (asked >= 1 cycle ago)
     reg                 gmode;               // this copy reads global memory
-    reg [15:0]          g_line;              // byte address of the line being fetched
+    reg [22:0]          g_line;              // byte address of the line being fetched
     reg [3:0]           g_words;             // words still to land (global mode)
 
     assign busy    = active;
     reg                 m_req_r;
     assign m_req   = m_req_r && !hold;
     assign rd_req  = active && !gmode && (left != 6'd0) && !hold;
-    assign m_addr  = {7'd0, g_line[15:4], 2'b00};
+    assign m_addr  = {g_line[22:4], 2'b00};
     assign wr_req  = active;
     assign rd_addr = s_ptr;
 
@@ -106,7 +106,7 @@ module copy_engine #(
                 if (start) begin
                     active        <= 1'b1;
                     gmode         <= src_global;
-                    g_line        <= {gsrc[15:4], 4'd0};
+                    g_line        <= {gsrc[22:4], 4'd0};
                     g_words       <= nwords;
                     m_req_r         <= src_global;
                     s_ptr         <= src;
@@ -130,7 +130,7 @@ module copy_engine #(
                     if (g_words == 4'd0 || (m_rvalid && g_words == 4'd1)) begin
                         active <= 1'b0;
                     end else begin
-                        g_line <= g_line + 16'd16;      // next line
+                        g_line <= g_line + 23'd16;      // next line
                         m_req_r  <= 1'b1;
                     end
                 end

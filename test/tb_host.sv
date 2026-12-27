@@ -24,7 +24,7 @@ module tb;
         .O_sdram_cas_n(sd_cas_n), .O_sdram_ras_n(sd_ras_n), .O_sdram_wen_n(sd_we_n),
         .O_sdram_dqm(sd_dqm), .O_sdram_addr(sd_addr), .O_sdram_ba(sd_ba), .IO_sdram_dq(sd_dq)
     );
-    sdram_model chip (
+    sdram_model #(.ADDR_BITS(21)) chip (        // all 8 MB
         .clk(sd_clk), .cke(sd_cke), .cs_n(sd_cs_n), .ras_n(sd_ras_n), .cas_n(sd_cas_n),
         .we_n(sd_we_n), .ba(sd_ba), .addr(sd_addr), .dqm(sd_dqm), .dq(sd_dq)
     );
@@ -56,6 +56,9 @@ module tb;
         uart_recv(b);
         $display("host CPU verdict: '%c'; SDRAM %0d violations", b, chip.violations);
         if (b !== "P") fails = fails + 1;
+        if (chip.mem[21'h1fffff][31:16] !== 16'h1234 || chip.mem[21'h0fffff][31:16] !== 16'h5678) begin
+            fails = fails + 1; $display("  the host CPU's window does not cover the 8 MB");
+        end
         if (chip.violations != 0) fails = fails + 1;
         if (fails == 0)
             $display("RESULT: PASS - RV32I host loaded the kernel, launched 2 blocks, read results from SDRAM: all right");

@@ -22,7 +22,7 @@
 // Per request: drive raddr -> wait 1 cycle (BRAM latency) -> 1-cycle ready pulse.
 module lsu_arbiter #(
     parameter THREADS   = 4,
-    parameter ADDR_BITS = 13
+    parameter ADDR_BITS = 23
 ) (
     input  wire                 clk,
     input  wire                 reset,
@@ -40,7 +40,7 @@ module lsu_arbiter #(
 
     // ---- global memory (the core's L1): variable latency, req held until ack ----
     output reg                  g_req,
-    output reg  [15:0]          g_addr,
+    output reg  [22:0]          g_addr,
     input  wire                 g_ack,
     input  wire [15:0]          g_rdata,
 
@@ -111,7 +111,7 @@ module lsu_arbiter #(
             svc_space <= 2'd0;
             svc_hi    <= 1'b0;
             g_req     <= 1'b0;
-            g_addr    <= 16'd0;
+            g_addr    <= 23'd0;
             r_req     <= 1'b0;
             r_addr    <= 8'd0;
             for (j = 0; j < THREADS; j = j + 1) rdata[j] <= 16'd0;
@@ -129,7 +129,7 @@ module lsu_arbiter #(
                                 state  <= S_RWAIT;
                             end else if (space[sel] == 2'd2) begin
                                 g_req  <= 1'b1;               // LDG -> L1
-                                g_addr <= addr[sel][15:0];
+                                g_addr <= addr[sel][22:0];
                                 state  <= S_GWAIT;
                             end else begin
                                 if (space[sel] == 2'd1) sh_raddr  <= addr[sel][9:2];

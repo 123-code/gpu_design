@@ -15,10 +15,11 @@
 //   space 1  shared memory: the 16-bit halfword at byte address waddr, as a
 //            32-bit word write with byte enables (addr[1] picks the half)
 // `hold` grants nothing (another unit, the copy engine, owns the shared
-// write port this cycle).
+// write port this cycle). `mem_hold` grants no main-memory store: the
+// weight-streaming engine is writing its results there.
 module lsu_write_arbiter #(
     parameter THREADS   = 4,
-    parameter ADDR_BITS = 13
+    parameter ADDR_BITS = 23
 ) (
     input  wire                 clk,
     input  wire                 reset,
@@ -31,11 +32,12 @@ module lsu_write_arbiter #(
     input  wire [THREADS*2-1:0]         space_p,          // 0 main, 1 shared, 2 global
 
     input  wire                    hold,
+    input  wire                    mem_hold,
 
     // ---- main memory write port ----
     // ---- global memory (the core's L1 write buffer; takes it or not, same cycle) ----
     output wire                 g_wreq,
-    output wire [15:0]          g_waddr,
+    output wire [22:0]          g_waddr,
     output wire [15:0]          g_wdata,
     input  wire                 g_wack,
 
@@ -106,8 +108,8 @@ module lsu_write_arbiter #(
     wire sel_ok = (space[sel] == 2'd2) ? g_wack
                 : to_peer              ? r_wack
                 : (space[sel] == 2'd1) ? !x_wack     // our shared port is taken by the peer
-                :                        1'b1;
-    assign g_waddr = waddr[sel][15:0];
+                :                        !mem_hold;
+    assign g_waddr = waddr[sel][22:0];
     assign g_wdata = wdata[sel];
 
     always @(posedge clk) begin

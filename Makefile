@@ -6,20 +6,22 @@ IVERILOG  ?= iverilog
 VVP       ?= vvp
 VERILATOR ?= verilator
 
-.PHONY: regress regress-full fuzz-tc sim-mlc sim-subset sim-grid sim-smem sim-mma sim-mma-all sim-tma sim-sdram sim-global sim-cluster sim-cpi sim-drain sim-host sim-link mlc sim-mlp2 run-mlp2 drill drill-peek sim sim-vl sim-loadrun sim-divergence sim-divmerge sim-warps sim-mac32 sim-mlp build build-oss build-oss-max flash flash-oss flash-oss-max flash-persist bench asm demo record clean run-jpp sim-nn sim-mnist-jpp sim-jpp-features sim-mnist-jpp-full run-mnist-jpp sim-raycast run-raycast sim-hdmi build-oss-hdmi flash-oss-hdmi
+.PHONY: regress regress-full fuzz-tc fuzz-stream sim-mlc sim-users sim-subset sim-grid sim-smem sim-mma sim-mma-all sim-tma sim-sdram sim-global sim-cluster sim-cpi sim-drain sim-host sim-link sim-stream sim-l1 sim-wide mlc sim-mlp2 run-mlp2 run-users drill drill-peek sim sim-vl sim-loadrun sim-divergence sim-divmerge sim-warps sim-mac32 sim-mlp build build-oss build-oss-max flash flash-oss flash-oss-max flash-persist bench asm demo record clean run-jpp sim-nn sim-mnist-jpp sim-jpp-features sim-mnist-jpp-full run-mnist-jpp sim-raycast run-raycast sim-hdmi build-oss-hdmi flash-oss-hdmi
 
 # Regression: every self-checking testbench that runs in a few seconds.
 # regress-full adds the minute-scale end-to-end sims and a short fuzz.
 REGRESS = sim-loadrun sim-divergence sim-divmerge sim-warps sim-mac32 sim-mlp \
-          sim-nn sim-mnist-jpp sim-jpp-features sim-grid sim-smem sim-mma-all sim-tma sim-sdram sim-global sim-cluster sim-cpi sim-drain sim-host sim-link sim-subset
+          sim-nn sim-mnist-jpp sim-jpp-features sim-grid sim-smem sim-mma-all sim-tma sim-sdram sim-global sim-cluster sim-cpi sim-drain sim-host sim-link \
+          sim-stream sim-l1 sim-wide sim-users sim-subset
 REGRESS_FULL = $(REGRESS) sim-mlp2 sim-mnist-jpp-full sim-raycast sim-hdmi
 regress:        ## Run the fast self-checking testbenches; stops at the first FAIL
 	@python3 test/regress.py $(REGRESS)
 
-regress-full:   ## regress + the slow end-to-end sims + a 20-model fuzz
+regress-full:   ## regress + the slow end-to-end sims + a 40-model fuzz
 	@python3 test/regress.py $(REGRESS_FULL)
 	cd software && python3 fuzz_mlc.py --n 20 --seed 1
 	cd software && python3 fuzz_mlc.py --n 10 --seed 1 --tc
+	cd software && python3 fuzz_mlc.py --n 10 --seed 1 --stream
 
 # Run any testbench under Verilator (the tool the job posting names) instead of
 # iverilog. Verilator is a stricter linter and much faster; --timing lets it
@@ -134,7 +136,7 @@ sim-mnist-jpp:  ## AI demo: the MNIST classifier written in J++ (mnist_fc.jpp) p
 
 # ---- ML compiler: model JSON -> data image + kernel, nothing baked in the bitstream ----
 MODEL ?= mlp_169_32_10
-MLC_FLAGS ?=      # --tc: Linear layers on the tensor core
+MLC_FLAGS ?=      # --tc: Linear layers on the tensor core; --stream: their weights streamed from global memory
 IMAGE ?= 0
 TORCH_PY ?= $(HOME)/cnn_chip/venv/bin/python
 # per-model frontend; default is the torch-free random-weight exporter
@@ -154,19 +156,38 @@ FUZZ_N ?= 200
 fuzz:           ## Differential fuzz: FUZZ_N random models, graph reference == compiler reference == RTL (seed with FUZZ_SEED)
 	cd software && python3 fuzz_mlc.py --n $(FUZZ_N) --seed $(or $(FUZZ_SEED),1)
 
-sim-mlc:        ## Any compiled model on the generic harness (1 warp x 9 lanes). Usage: make sim-mlc MODEL=mlp_169_32_10 MLC_FLAGS=--tc
+sim-mlc:        ## Any compiled model on the generic harness (1 warp x 9 lanes). Usage: make sim-mlc MODEL=mlp_169_32_10 MLC_FLAGS=--tc (or --stream)
 	$(MAKE) mlc
-	$(IVERILOG) -g2012 -s tb -o sim_mlc test/tb_mlc.sv src/*.sv
-	b=software/build/$(MODEL); $(VVP) -n sim_mlc +PROG=$$b.hex +DATA=$$b.data.hex +EXPECT=$$b.expect.hex \
-	  +PROG_WORDS=$$(wc -l < $$b.hex) +DATA_BYTES=$$(wc -l < $$b.data.hex) +N_REPLY=$$(wc -l < $$b.expect.hex) | grep RESULT
+	$(IVERILOG) -g2012 -s tb -o sim_mlc test/tb_mlc.sv test/sdram_model.sv src/*.sv
+	b=software/build/$(MODEL); lines() { echo $$(($$(wc -l < $$1))); }; w=; \
+	  if [ -s $$b.weights.hex ]; then w="+PRELOAD +WEIGHTS=$$b.weights.hex +WEIGHT_BYTES=$$(lines $$b.weights.hex)"; fi; \
+	  $(VVP) -n sim_mlc +PROG=$$b.hex +DATA=$$b.data.hex +EXPECT=$$b.expect.hex $$w \
+	  +PROG_WORDS=$$(lines $$b.hex) +DATA_BYTES=$$(lines $$b.data.hex) +N_REPLY=$$(lines $$b.expect.hex) | grep RESULT
 
-fuzz-tc:        ## The same fuzz, compiled with --tc (every Linear on the tensor core)
+DIGITS ?= 0 1 2 3
+sim-users:      ## Four digits at once through the trained MLP: on the tensor core, weights streamed from SDRAM, and that on the streaming board's configuration
+	cd software && python3 with_digits.py models/mnist_mlp.json build/digits.json $(DIGITS)
+	cd software && python3 fuzz_mlc.py --model build/digits.json --tc
+	cd software && python3 fuzz_mlc.py --model build/digits.json --stream
+	cd software && python3 fuzz_mlc.py --model build/digits.json --stream --board
+
+fuzz-tc:        ## The same fuzz, compiled with --tc (every Linear on the tensor core), 1 to 4 users
 	cd software && python3 fuzz_mlc.py --n $(FUZZ_N) --seed $(or $(FUZZ_SEED),1) --tc
+
+fuzz-stream:    ## The same fuzz, compiled with --stream (Linear weights streamed from global memory), 1 to 4 users
+	cd software && python3 fuzz_mlc.py --n $(FUZZ_N) --seed $(or $(FUZZ_SEED),1) --stream
 
 run-mlp2:       ## Run the compiled 2-layer MLP on the FPGA and read back scores + prediction
 	$(MAKE) mlc
-	cd software && python3 send_kernel.py build/$(MODEL).hex \
-	    --data-hex build/$(MODEL).data.hex --pad 1 --read 24
+	cd software && b=build/$(MODEL); w=; if [ -s $$b.weights.hex ]; then w="--load 0x10000 $$b.weights.hex"; fi; \
+	  python3 send_kernel.py $$b.hex $$w --data-hex $$b.data.hex --pad 1 --read 24
+
+run-users:      ## Four digits at once on the FPGA, streaming board (oss_build/build_board.sh stream): both cores answer, 4 x [len][scores][digit] each
+	cd software && python3 with_digits.py models/mnist_mlp.json build/digits.json $(DIGITS)
+	cd software && cargo run --quiet --bin graph_compiler -- build/digits.json --stream
+	cd software && cargo run --quiet -- build/digits.asm build/digits.hex
+	cd software && python3 send_kernel.py build/digits.hex --load 0x10000 build/digits.weights.hex \
+	    --data-hex build/digits.data.hex --pad 1 --read 96
 
 sim-nn:         ## AI demo: a neuron written in J++ (nn.jpp) runs on the MAC, computes 64
 	cd software && cargo run --quiet --bin jpp -- nn.jpp nn.asm
@@ -255,6 +276,26 @@ sim-global:     ## Global memory: SDRAM + L1 + LDG/STG + TMAG->MMA, 4 blocks sha
 	cd software && cargo run --quiet -- build/global.asm build/global.hex > /dev/null
 	$(IVERILOG) -g2012 -s tb -o sim_global test/tb_global.sv test/sdram_model.sv src/*.sv
 	$(VVP) sim_global
+
+sim-stream:     ## Weight-streaming engine + SDRAM controller: random commands, 5 competing clients, bandwidth floor
+	$(IVERILOG) -g2012 -s tb -o sim_stream test/tb_stream.sv test/sdram_model.sv src/sdram_ctrl.sv \
+	  src/mem_arb.sv src/stream_engine.sv src/main_memory.sv
+	$(VVP) sim_stream +N=24
+
+sim-l1:         ## The L1 cache alone: random loads and stores over pages that collide in every set
+	$(IVERILOG) -g2012 -s tb -o sim_l1 test/tb_l1.sv src/l1_cache.sv
+	$(VVP) sim_l1
+
+sim-wide:       ## 8 MB of global memory (GPAGE, load frames, TMAG over 64 KB) and SMV / SWAIT under load, whole chip
+	@mkdir -p software/build
+	@for k in wide smv; do \
+	  (cd software && python3 gen_stream_test.py $$k --out build/$$k && \
+	   cargo run --quiet -- build/$$k.asm build/$$k.hex > /dev/null && \
+	   python3 gen_stream_test.py link --out build/$$k) || exit 1; \
+	done
+	$(IVERILOG) -g2012 -s tb -o sim_wide test/tb_wide.sv test/sdram_model.sv src/*.sv
+	$(VVP) sim_wide +prefix=software/build/wide
+	$(VVP) sim_wide +prefix=software/build/smv +busy
 
 sim-cluster:    ## Clusters: DSMEM stores/loads across the core pair, CBAR, MMA2 (B split over both cores), s8 + mxf4
 	@mkdir -p software/build

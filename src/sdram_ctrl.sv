@@ -23,6 +23,24 @@
 // Address: word address [20:0] = {row[10:0], bank[1:0], col[7:0]}.
 // Clients see req/ack (ack = request taken), then rvalid x4 (reads) and a
 // done pulse when the operation, including precharge, is over.
+//
+// Streaming port (stream_engine.sv, the weight reader). A line read keeps the
+// data bus busy 4 cycles in ~14. The stream keeps the row open and issues one
+// READ every 4 cycles, so words arrive on every cycle:
+//
+//   cycle   0    1    2    3    4    5    6    7
+//   cmd    RD0            ACT1 RD1                      (ACT1 only when the
+//   data             w0   w1   w2   w3   w4 ...          next burst is in a
+//                                                        new row)
+//
+// Rows are consecutive 1 KB blocks and consecutive rows sit in different
+// banks, so the next row is activated under the last burst of this one and a
+// row change costs nothing. `s_req` says the burst at `s_addr` may be read;
+// `s_take` says its READ is going out, so the client moves s_addr on; the
+// words come back in order on rdata with s_valid. The stream steps aside for
+// a refresh at any burst, and for a waiting req/ack client at every 16th
+// burst (64 cycles); it then lets up to SHORT_TURNS short operations through
+// before it resumes. That bounds the wait on both sides.
 // ============================================================================
 module sdram_ctrl #(
     parameter INIT_CYCLES  = 10800,      // 200 us at 54 MHz
@@ -41,6 +59,12 @@ module sdram_ctrl #(
     output reg  [31:0] rdata,
     output reg         done,
     output wire        init_done,
+
+    // streaming reads
+    input  wire        s_req,
+    input  wire [20:0] s_addr,           // word address, 4-word aligned
+    output wire        s_take,
+    output reg         s_valid,          // rdata = the next word of the stream
 
     // SDRAM pins (names follow the Tang Nano 20K's embedded-SDRAM ports)
     output wire        sdram_cke,
@@ -66,7 +90,8 @@ module sdram_ctrl #(
 
     localparam S_INIT = 4'd0, S_IPRE = 4'd1, S_IREF = 4'd2, S_IMRS = 4'd3,
                S_IDLE = 4'd4, S_REF = 4'd5, S_ACT = 4'd6, S_RD = 4'd7,
-               S_WR = 4'd8, S_TAIL = 4'd9;
+               S_WR = 4'd8, S_TAIL = 4'd9,
+               S_SACT = 4'd10, S_STREAM = 4'd11, S_SEND = 4'd12;
     reg [3:0]  state;
     reg [15:0] cnt;
     reg [15:0] ref_cnt;
@@ -77,6 +102,25 @@ module sdram_ctrl #(
     reg [3:0]  op_wbe;
 
     assign init_done = (state >= S_IDLE);
+    wire ref_due = (ref_cnt >= REF_INTERVAL);
+
+    // ---- streaming ----
+    localparam SHORT_TURNS = 3'd5;       // one per req/ack client (top.sv)
+    reg [2:0]  turns;                    // short operations that may still go first
+    reg        after_op;                 // one just ended: mem_arb shows its next
+                                         // request (if any) a cycle from now
+    reg [1:0]  slot;                     // cycle within the 4-cycle burst
+    reg [12:0] s_row;                    // {row, bank} of the burst last read
+    reg        s_open;                   // ... and that row is still open
+    reg        s_more;                   // another burst follows this one
+    reg [4:0]  s_pipe;                   // s_pipe[0]: a stream word is on the bus
+    assign s_take = (state == S_STREAM) && (slot == 2'd0);
+    // Decided two cycles after a READ, when s_addr already points at the next
+    // burst. It may follow at once if it is in the open row, or in another
+    // bank once this row has auto-precharged.
+    wire s_reach = s_open ? (s_addr[20:8] == s_row) : (s_addr[9:8] != s_row[1:0]);
+    wire s_yield = req && (s_addr[5:2] == 4'd0);
+    wire s_go    = s_req && s_reach && !ref_due && !s_yield;
 
     always @(posedge clk) begin
         if (reset) begin
@@ -90,6 +134,8 @@ module sdram_ctrl #(
             sdram_addr <= 11'd0;
             ack <= 1'b0; rvalid <= 1'b0; done <= 1'b0;
             iref <= 2'd0;
+            s_valid <= 1'b0; s_pipe <= 5'd0; s_open <= 1'b0; s_more <= 1'b0;
+            slot <= 2'd0; s_row <= 13'd0; turns <= SHORT_TURNS; after_op <= 1'b0;
         end else begin
             cmd    <= C_NOP;
             ack    <= 1'b0;
@@ -97,6 +143,12 @@ module sdram_ctrl #(
             done   <= 1'b0;
             cnt    <= cnt + 16'd1;
             if (state >= S_IDLE) ref_cnt <= ref_cnt + 16'd1;
+
+            // Stream data: beat k of a READ launched at edge E is sampled at
+            // E+CL+k, whatever the state machine does meanwhile.
+            s_pipe  <= (s_pipe >> 1) | (s_take ? 5'b11110 : 5'd0);
+            s_valid <= s_pipe[0];
+            if (s_pipe[0]) rdata <= sdram_dq;
 
             case (state)
                 S_INIT: if (cnt >= INIT_CYCLES) begin
@@ -119,9 +171,11 @@ module sdram_ctrl #(
                 S_IMRS: if (cnt >= 3) state <= S_IDLE;
 
                 S_IDLE: begin
-                    if (ref_cnt >= REF_INTERVAL) begin
+                    after_op <= 1'b0;
+                    if (ref_due) begin
                         cmd <= C_REF; ref_cnt <= 16'd0; cnt <= 16'd0; state <= S_REF;
-                    end else if (req) begin
+                    end else if (req && (!s_req || turns != 3'd0)) begin
+                        if (s_req) turns <= turns - 3'd1;
                         ack      <= 1'b1;
                         op_we    <= we;
                         op_addr  <= addr;
@@ -131,6 +185,12 @@ module sdram_ctrl #(
                         sdram_ba   <= addr[9:8];
                         sdram_addr <= addr[20:10];
                         cnt <= 16'd0; state <= S_ACT;
+                    end else if (s_req && (!after_op || turns == 3'd0)) begin
+                        turns      <= SHORT_TURNS;
+                        cmd        <= C_ACT;
+                        sdram_ba   <= s_addr[9:8];
+                        sdram_addr <= s_addr[20:10];
+                        state      <= S_SACT;
                     end
                 end
                 S_REF: if (cnt >= 8) state <= S_IDLE;
@@ -172,7 +232,41 @@ module sdram_ctrl #(
                 // auto-precharge (tWR + tRP) before the next ACTIVE
                 S_TAIL: if (cnt >= 3) begin
                     done  <= 1'b1;
+                    after_op <= 1'b1;
                     state <= S_IDLE;
+                end
+
+                // ---- streaming: one READ every 4 cycles, rows back to back ----
+                S_SACT: begin                    // the READ goes out at ACT + 2 (tRCD)
+                    sdram_dqm <= 4'b0000;
+                    slot      <= 2'd0;
+                    state     <= S_STREAM;
+                end
+                S_STREAM: begin
+                    slot <= slot + 2'd1;
+                    if (slot == 2'd0) begin
+                        cmd        <= C_READ;
+                        sdram_ba   <= s_addr[9:8];
+                        // A10: the last burst of a row precharges it by itself
+                        sdram_addr <= {&s_addr[7:2], 2'b00, s_addr[7:0]};
+                        s_row      <= s_addr[20:8];
+                        s_open     <= !(&s_addr[7:2]);
+                    end
+                    if (slot == 2'd2) begin
+                        s_more <= s_go;
+                        if (s_go && !s_open) begin
+                            cmd        <= C_ACT; // the next row, in another bank
+                            sdram_ba   <= s_addr[9:8];
+                            sdram_addr <= s_addr[20:10];
+                        end
+                    end
+                    if (slot == 2'd3 && !s_more) begin cnt <= 16'd0; state <= S_SEND; end
+                end
+                // READ + 4 is the earliest PRECHARGE that does not cut the
+                // burst (CL 2); the next ACTIVE or REFRESH comes tRP later.
+                S_SEND: begin
+                    if (s_open) begin cmd <= C_PRE; sdram_addr[10] <= 1'b1; s_open <= 1'b0; end
+                    if (cnt >= 1) state <= S_IDLE;
                 end
                 default: state <= S_IDLE;
             endcase

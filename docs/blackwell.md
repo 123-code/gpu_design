@@ -14,12 +14,13 @@ drive each one and the testbench that proves it.
 | [Tensor core + TMEM](#tensor-core--tmem) | 5th-gen tensor core, `tcgen05.mma` / `.ld`, Tensor Memory | `make sim-mma` |
 | [FP8 / FP4 / MX block scaling](#fp8--fp4--mx-block-scaling) | `kind::f8f6f4`, `kind::mxf4` (2nd-gen Transformer Engine) | `make sim-mma-all` |
 | [TMA bulk copy](#tma-bulk-copy) | Tensor Memory Accelerator, `cp.async.bulk` | `make sim-tma` |
-| [Global memory: SDRAM + L1](#global-memory-sdram--l1) | HBM3e + memory controllers, per-SM L1 | `make sim-sdram`, `make sim-global` |
+| [Global memory: SDRAM + L1](#global-memory-sdram--l1) | HBM3e + memory controllers, per-SM L1 | `make sim-sdram`, `make sim-global`, `make sim-l1`, `make sim-wide` |
 | [Clusters: DSMEM, CBAR, MMA2](#clusters-dsmem-cbar-mma2) | thread-block clusters, distributed shared memory, `cta_group::2` | `make sim-cluster` |
 | [Overlapped and pipelined issue](#overlapped-issue) | the SM's instruction pipeline | `make sim-cpi` |
 | [On-chip host CPU](#on-chip-host-cpu) | Grace + NVLink-C2C (GB200's CPU sharing memory with the GPU) | `make sim-host` |
 | [Board-to-board link](#board-to-board-link) | NVLink / NVL72 (GPUs storing into each other's memory) | `make sim-link` |
 | [Linear on the tensor core](#linear-on-the-tensor-core) | cuBLAS/CUTLASS lowering a GEMM onto tensor cores | `make fuzz-tc`, `make sim-mlc MLC_FLAGS=--tc` |
+| [Weight streaming](#weight-streaming) | none | `make sim-stream`, `make sim-users`, `make fuzz-stream` |
 
 Everything here is checked in simulation (`make regress`). A board subset
 places and routes for the GW2AR-18 (see [Board fit](#board-fit)); none of it
@@ -239,17 +240,19 @@ package, and the design never used it. Now it is global memory:
               ├─ core 0 port ───┤
               │                 └─ L1 0 (LDG/STG)
  core 1 port ─┼─ mem_arb (round robin) ── sdram_ctrl ── SDRAM (2M x 32)
- host DMA ────┘
+ host DMA ────┘                               │
+                 streaming engine (SMV) ──────┘
 ```
 
 - **`src/sdram_ctrl.sv`**: closed-page controller. Power-up sequence
   (200 us wait, PRECHARGE ALL, two AUTO REFRESH, LOAD MODE: burst 4, CL 2),
   refresh every 750 cycles, and two operations, both with auto-precharge: a
   4-word line read and a byte-masked word write. The SDRAM is clocked from
-  the inverted system clock, so commands are sampled mid-cycle.
+  the inverted system clock, so commands are sampled mid-cycle. A second port
+  streams weights ([Weight streaming](#weight-streaming)).
 - **`src/mem_arb.sv`**: round-robin arbiter, one memory operation at a time.
   Used twice: in each core (L1 vs. copy engine) and at the top (core 0,
-  core 1, host DMA).
+  core 1, host DMA, host CPU, board link).
 - **`src/l1_cache.sv`**: per-core 256-byte L1, 16 direct-mapped 16-byte
   lines (one SDRAM burst). Loads that hit return in 2 cycles; a miss fills
   the line with one burst. Stores are write-through, no-write-allocate, and
@@ -261,13 +264,21 @@ package, and the design never used it. Now it is global memory:
   fetches 16-byte lines straight into shared memory, bypassing the L1.
 - **The host can load global memory.** Header `data_size` bit 15 sends the
   payload to SDRAM instead of the data memories
-  (`send_kernel.py --global`).
+  (`send_kernel.py --global`). A frame whose `instr_size` is 511 only loads:
+  three address bytes follow the size, nothing starts, and the next frame may
+  follow at once. That is how a model bigger than one frame gets in, anywhere
+  in the 8 MB (`send_kernel.py --load ADDR FILE`).
+- **All 8 MB are reachable.** Registers are 16 bits, so `LDG`, `STG` and
+  `TMAG` name a byte within a 64 KB page, and `GPAGE` picks the page. Each
+  lane has its own (`TMAG` uses lane 0's). It is 0 when a block starts, so a
+  kernel that never sets it sees what it always did.
 
 | Instruction | Encoding | Meaning |
 |---|---|---|
 | `LDG Rd, [Rs]` | `LDR` with imm bit 4 | Rd = global halfword at byte address Rs (through the L1) |
 | `STG Rt, [Rs]` | `STR` with rd field = 2 | global halfword at byte address Rs = Rt (posted, write-through) |
 | `TMAG Rs, Rd, #n` | `ADDB`, rd field `011` | TMA from global memory [Rs] (16-byte aligned) to shared [Rd] |
+| `GPAGE Rs` | `ADDB`, rd field `001` | this lane's `LDG` / `STG` / `TMAG` use 64 KB page Rs[6:0] of global memory |
 
 **Testing.** `test/sdram_model.sv` is a behavioural model of the SDRAM that
 also *checks the protocol*: commands before LOAD MODE, READ/WRITE to a
@@ -287,6 +298,12 @@ check (588 of them) exposed it.
   checked byte for byte against `software/gen_global_test.py`. Both L1s
   must report hits, and the model must report zero violations. A planted
   bug in the L1 hit path fails the test.
+- `make sim-l1`: the cache alone. 6,000 random loads and 5,000 stores whose
+  addresses collide in every set across pages.
+- `make sim-wide`: the whole chip over the whole 8 MB. Load-only frames, 16
+  lanes on 16 different pages, a `TMAG` across a page boundary. When `done`
+  rises, all 8 MB and both data memories are compared, so a stray write
+  anywhere fails.
 
 **A block is not done until its work has landed.** A posted store can
 still sit in the L1 write buffer after the block's last warp retires, and an
@@ -488,12 +505,14 @@ An NVL72 rack's 72 GPUs can each store directly into any other's memory over
 NVLink. `src/board_link.sv` does that for two boards joined by two wires
 (`link_tx` to the other board's `link_rx`):
 
-- A global store (`STG`) whose address has **bit 15** set is remote. Each
+- A global store (`STG`) to **0x8000-0xFFFF of page 0** is remote. Each
   core's global port goes through a `link_router`, which sends such a store
   to the link instead of the SDRAM and acknowledges it once queued, so it
   stays posted. Remote loads are not supported (they read 0); the pattern
   is "push to the peer, then synchronize", as with NVLink stores and a
-  barrier.
+  barrier. With the link on, those 32 KB of a board's own SDRAM are therefore
+  out of its cores' reach (the host and the streaming engine still see them);
+  every other page is local.
 - The link queues up to 8 stores and sends each as a 5-byte packet
   (`0xA5`, address, data), UART-framed at `LINK_DIV` system clocks per bit.
   That is 13.5 Mbit/s at 54 MHz, about eight orders of magnitude short of
@@ -520,8 +539,9 @@ compiler uses it".
 
 - **A new MMA kind, `u8` (kind 4): int8 A x uint8 B.** Quantized inference
   multiplies signed weights by post-ReLU activations (0..255), which do not
-  fit `s8`. A = 4 neurons x 4 inputs of weights, B column 0 = 4 activations
-  (columns 1..3 stay zero), so D column 0 is 4 neurons' accumulators.
+  fit `s8`. A = 4 neurons x 4 inputs of weights, B column u = 4 activations
+  of user u, so D column u is 4 neurons' accumulators for that user. One
+  weight tile serves up to four users; with one, columns 1..3 stay zero.
 - **The planner lays the weights out in tile order**: 16-byte 4x4 tiles,
   zero-padded at the edges, so each A tile is a single `TMA`.
 - **`TLDQ` is FOUT.** `clamp(D >>> (8 + shift), 0, 255)` is exactly the
@@ -537,15 +557,15 @@ Per neuron group: `TMA` the weight tile, `TMA` 4 activations, `TMAWAIT`,
 `MMA` (accumulate after the first block), and at the end of the group one
 `TLDQ` and a store.
 
-| 2-layer MLP 169 -> 32 -> 10, 1 warp x 9 lanes (`make sim-mlc`) | kernel cycles |
+| 2-layer MLP 169 -> 32 -> 10, 1 warp x 9 lanes (`make sim-mlc`) | kernel cycles, UART reply included |
 |---|---|
-| FMAC loops (default) | 829,826 |
-| `--tc` | 25,677 |
+| FMAC loops (default) | 794,904 |
+| `--tc` | 23,269 |
 
-32x on this model, bit-identical scores. `make fuzz-tc` fuzzes random graphs
-with `--tc` against the same three-way check as `make fuzz`; seeds 1-6 and
-11-24 pass, and three deep models are rejected at compile time because the
-tensor-core code is larger and they no longer fit 256 instruction words.
+34x on this model, bit-identical scores. `make fuzz-tc` fuzzes random graphs
+with `--tc` against the same three-way check as `make fuzz`, with 1 to 4
+users. Of seeds 1-300, 224 match bit for bit and the compiler rejects 76: the
+tensor-core code is larger, and they no longer fit 256 instruction words.
 
 The fuzzer found one real problem on the way: the last input block of a
 Linear reads 4 activations even when fewer are real. Those bytes meet zero
@@ -557,49 +577,142 @@ Needs a 1-warp launch, as the FMAC path already does.
 
 ---
 
+## Weight streaming
+
+Not a Blackwell feature. A B200 brings weights from HBM through its L2 and
+shared memory to the tensor core, and `TMAG` + `MMA` copy that route at this
+scale. Here it is the bottleneck: such a loop keeps the SDRAM bus busy 22.6%
+of the time, and moves every weight four times (SDRAM to copy engine to shared
+memory to operand register to multiplier) to use it once.
+
+`src/stream_engine.sv` moves each weight once. SDRAM rows stream straight into
+the multipliers, and up to four users' activations use each word in the cycle
+it arrives:
+
+```
+ SDRAM ── 32 bits a cycle ── 8 int4 weights x 4 users = 32 multipliers ── accumulators
+```
+
+Neither half is a new idea. Every inference server batches users over one
+weight read, and dataflow chips stream weights past fixed multipliers.
+
+| Instruction | Encoding | Meaning |
+|---|---|---|
+| `SMV Rs` | `MACL`, rd field `100` | start the command whose 16-byte descriptor is at data-memory address Rs (lane 0's); do not wait |
+| `SWAIT` | `0xF010` (`RET` with bit 4) | wait until this core's command, and any chained to it, is done |
+
+One command is a whole layer, `y = clamp((W x) >>> shift)` for 1 to 4 users,
+up to 2048 inputs and 512 outputs, with int4 or int8 weights. Weights come
+from global memory; activations stay in the core's 8 KB data memory. A flag
+chains to the next descriptor, so a stack of layers is one `SMV`. The
+descriptor and the weight order are described at the top of the file, and
+`software/stream_ref.py` builds both.
+
+- **The SDRAM controller streams.** A line read uses the data bus 4 cycles in
+  about 14. The stream issues a READ every 4 cycles and opens the next row, in
+  another bank, under the last bursts of this one, so a row change costs
+  nothing. Every 16 bursts it steps aside if the L1s, the copy engines, the
+  host or the link are waiting, and a refresh always goes first.
+- **int8 needs no extra multipliers.** A byte is two nibbles times the same
+  activation; the high one's sum is shifted left by 4.
+- **One engine serves both cores**, because one stream already fills the bus.
+- **Users are interleaved** four values at a time, the order in which one
+  `TMA` stages a tensor-core operand, so `--tc` and `--stream` share a layout.
+
+**From a model.** `graph_compiler --stream` puts the Linear weights in global
+memory (int4 for a layer whose weights all fit -8..7, else int8) and runs all
+of them with one chained `SMV`. Both `--stream` and `--tc` take several users:
+give the input tensor 2 to 4 inputs, back to back, and the reply is one frame
+per user.
+
+| Trained MLP 169 -> 32 -> 10, int8, cycles to the answer | 1 user | 4 users | per user, at 4 |
+|---|---|---|---|
+| FMAC loops (default) | 792,083 | one at a time | 792,083 |
+| `--tc` | 20,448 | 25,648 | 6,412 |
+| `--stream` | 1,640 | 1,772 | 443 |
+
+These are for one core, from launch to the first reply byte; sending the reply
+over the UART then takes longer than the inference. The other core can run
+four more users on its own tensor core at the same time, but both cores share
+the streaming engine, so with the whole chip busy `--stream` is about 7 times
+faster per user than `--tc`, not 14.
+
+A bigger layer comes closer to the limit: 512 inputs x 256 outputs, int4, 4
+users runs 31.1 multiplies per cycle out of 32, with the bus 98% busy and one
+bit read from the SDRAM per multiply.
+
+What it does not do:
+
+- **Only Linear layers stream.** Conv and pool layers run on the lanes, one
+  user after another, so the CNN gains nothing from more users.
+- **`SMV` does not look in the L1**, and neither does `TMAG`. Weights a kernel
+  has just written with `STG` must have drained; an `LDG` after the last `STG`
+  makes sure of it.
+- **No energy figure.** Bits moved per multiply is what the simulation can
+  count. Joules need a board.
+
+**Testing.**
+
+- `make sim-stream`: the engine, the controller and the arbiter with five
+  other clients competing for the SDRAM. Random commands (1 to 4 users, int4
+  and int8, signed and unsigned, chains) against a bit-exact model. It also
+  fails if the stream drops under 97% of the bus or a client waits more than
+  200 cycles (129 is the worst seen).
+- `make sim-wide` (second half): kernels on both cores start eight commands
+  and keep loading, storing and copying around them. Everything in all three
+  memories must be right when `done` rises.
+- `make sim-users`: four MNIST test digits at once through the trained MLP,
+  with `--tc`, with `--stream`, and with `--stream` on the configuration that
+  fits the board. All three answer 7, 2, 1, 0, which is what the digits are.
+- `make fuzz-stream`: random models, the same three-way check as `make fuzz`,
+  with 1 to 4 users and weights at the int4 limits. Of seeds 1-400, 391 match
+  bit for bit and the compiler rejects 9 (over 256 instruction words).
+  `fuzz_mlc.py --verilator` does a hundred in half a minute.
+
+---
+
 ## Board fit
 
 `oss_build/build_board.sh` synthesizes, places and routes one configuration
-for the GW2AR-18 and prints nextpnr's utilisation and Fmax. With no
-arguments it builds the **board subset**:
+for the GW2AR-18 and prints nextpnr's utilisation and Fmax. It has two ready:
 
-- 2 cores x 1 warp x 4 lanes
-- tensor core with the int8 kinds only (`TC_KINDS` s8 + u8, the ones
-  `graph_compiler --tc` uses), TMA, shared memory, clusters
-- no global memory / L1 / SDRAM, no board link, no host CPU
+- **Default board**: 2 cores x 1 warp x 4 lanes; the tensor core with the int8
+  kinds only (`TC_KINDS` s8 + u8, the ones `graph_compiler --tc` uses), TMA,
+  shared memory, clusters. No global memory, link or host CPU.
+- **Streaming board** (`build_board.sh stream`): 2 cores x 1 warp x 2 lanes;
+  global memory, the L1s and the [streaming engine](#weight-streaming), for
+  `graph_compiler --stream`. No tensor core, TMA, link or host CPU. The engine
+  does the arithmetic, so it has only 2 lanes; with 4 it does not place.
 
 Any other configuration is a list of `chparam` settings for `top`, e.g.
 `bash oss_build/build_board.sh big -set THREADS_PER_BLOCK 9 -set BLOCK_DIM 9`.
 
-| Board subset, nextpnr-himbaechel | used / available |
-|---|---|
-| LUT4 | 16,324 / 20,736 (78%) |
-| ALU | 2,704 / 15,552 (17%) |
-| DFF | 5,915 / 15,552 (38%) |
-| BSRAM | 13 / 46 (28%) |
-| DSP (MULT18X18 + MULT9X9) | 8 + 28 |
-| sys_clk Fmax | 51.95 MHz against 54 (fails by 4%; see below) |
-
-The worst path in that build was the grid dispatcher's in-order retirement
-(block offset, a variable-length drain and the issue window, all
-combinational). The dispatcher now retires at most one block per cycle into
-a registered window, which removes that path; blocks take thousands of
-cycles, so nothing is lost. The rebuild with that change did not get through
-placement inside this environment's job time limit, so whether it now makes
-54 MHz is unmeasured: run the script again to find out.
-
-For comparison, everything on (2 x 9 lanes, all MMA kinds, L1s, SDRAM,
-link) synthesizes to ~71.5k LUT4 + 18.7k ALU, about 4x the chip; with every
-new feature off it is the old design. Per-module yosys numbers:
-
-| Module | LUT4 | FF | Notes |
+| yosys 0.71, nextpnr-himbaechel 0.11, placed and routed | default | streaming | available |
 |---|---|---|---|
-| `tensor_core` (all 5 kinds, MMA2) | ~7,000 | ~540 | per core; the FP8/FP4/MX datapaths are most of it, hence `TC_KINDS` |
-| `l1_cache` | 2,060 | 156 | per core |
-| `copy_engine` | 158 | 110 | per core |
-| `sdram_ctrl` | 391 | 178 | |
-| `board_link` (+ router) | 874 | 249 | |
-| `host_cpu` | 3,024 | 385 | 4 KB RAM in 2 BSRAM, register file in 32 RAM16SDP4 |
+| LUT4 | 15,458 (74%) | 14,234 (68%) | 20,736 |
+| ALU | 2,418 (15%) | 2,200 (14%) | 15,552 |
+| DFF | 6,118 (39%) | 7,349 (47%) | 15,552 |
+| BSRAM | 13 (28%) | 16 (34%) | 46 |
+| RAM16SDP4 | 112 (17%) | 336 (51%) | 648 |
+| MULT18X18 / MULT9X9 | 8 / 28 | 4 / 52 | 48 / 96 |
+| sys_clk Fmax, 54 MHz needed | 108.75 MHz | 113.68 MHz | |
+
+Both make timing inside the chip with room to spare. nextpnr does not check
+the paths to the SDRAM's own pins. Reads are the tight ones: the clock's way
+out, the SDRAM's access time and the data's way back share half a cycle, 9 ns.
+
+Everything on (2 x 9 lanes, all MMA kinds, L1s, SDRAM, link, streaming) needs
+37,973 LUT4, 1.8x the chip. Each module on its own (yosys 0.71, no wide-LUT muxes):
+
+| Module | LUT4 | ALU | FF | Notes |
+|---|---|---|---|---|
+| `tensor_core` (all 5 kinds, MMA2) | 1,739 | 606 | 543 | per core; + 8 MULT9X9, 56 RAM16SDP4. The two int8 kinds alone: 385 LUT4 |
+| `l1_cache` | 430 | 37 | 177 | per core; + 136 RAM16SDP4 |
+| `copy_engine` | 144 | 66 | 117 | per core |
+| `stream_engine` | 1,563 | 576 | 1,439 | one for both cores; + 32 MULT9X9, 64 RAM16SDP4, 3 BSRAM |
+| `sdram_ctrl` | 273 | 106 | 208 | |
+| `board_link` | 179 | 137 | 249 | + 8 RAM16SDP4, and a `link_router` (68 LUT) per core |
+| `host_cpu` | 1,213 | 292 | 385 | + 4 KB RAM in 2 BSRAM, register file in 32 RAM16SDP4 |
 
 **Ports.** A feature that is off takes its ports with it (`NO_SDRAM_PORTS`,
 `NO_LINK_PORTS`, set by the script), so the default build needs nothing
@@ -610,12 +723,19 @@ with global memory and the link on packs its IO with no constraint errors).
 With the link on, `src/gpu_link.cst` puts `link_tx` / `link_rx` on header
 pins 29 / 30 (pull-up on `link_rx`); check your board's pinout before wiring.
 
-**Tools.** The script needs no sv2v. With a recent yosys (OSS CAD Suite) it is
-one pass. In this environment the system yosys is 0.33, which does not infer
-Gowin DSPs and emits block-RAM cells nextpnr rejects, so the numbers above
-come from the split flow (`Y71=<yowasp-yosys>`: yosys 0.71 up to LUT mapping,
-the system yosys for ABC, YoWASP nextpnr). Memories are mapped without
-true-dual-port blocks (`oss_build/gowin/`), which nextpnr cannot place.
+**Tools.** The script needs no sv2v. The numbers above are its one-pass flow
+with both tools from PyPI:
+
+```bash
+pip install yowasp-yosys==0.71.* yowasp-nextpnr-himbaechel-gowin apycula
+YOSYS=yowasp-yosys NEXTPNR=yowasp-nextpnr-himbaechel-gowin PACK=1 bash oss_build/build_board.sh
+```
+
+yosys 0.72 dies on this design (an assertion in `fsm_extract`). Versions too
+old to infer Gowin DSPs, like the 0.33 in Ubuntu 24.04, can only do ABC, in the
+split flow (`Y71=<yowasp-yosys>`: yosys 0.71 up to LUT mapping, the system yosys
+from there). It works too, with a few more LUTs. Memories are mapped with a
+library adapted to nextpnr (`oss_build/gowin/`).
 
 None of this has been on a board yet: these are place-and-route results, not
 hardware runs.

@@ -11,7 +11,9 @@
 // protocol, so a controller bug fails the simulation instead of silently
 // reading garbage: access before LOAD MODE, READ/WRITE to a closed bank,
 // ACTIVE to an open bank, ACTIVE->READ/WRITE sooner than tRCD, PRECHARGE->
-// ACTIVE sooner than tRP, ACTIVE->ACTIVE (same bank) sooner than tRC, and a
+// ACTIVE/REFRESH sooner than tRP, ACTIVE->ACTIVE sooner than tRC (same bank)
+// or tRRD (any bank), ACTIVE->PRECHARGE sooner than tRAS, a READ or PRECHARGE
+// that cuts a read burst short, a WRITE while read data is on the bus, and a
 // missed refresh deadline. Violations print "SDRAM PROTOCOL" and count in
 // `violations`.
 //
@@ -22,6 +24,8 @@ module sdram_model #(
     parameter T_RCD       = 1,       // in clocks of this model's clock
     parameter T_RP        = 1,
     parameter T_RC        = 3,
+    parameter T_RAS       = 2,
+    parameter T_RRD       = 1,
     parameter T_REFI_MAX  = 1000000  // refresh deadline (clocks), checked
 ) (
     input  wire        clk,
@@ -51,6 +55,9 @@ module sdram_model #(
     integer    t_pre  [0:3];             // cycle the bank became precharged
     integer    cyc = 0;
     integer    last_ref = 0;
+    integer    t_act_any = -100;         // last ACTIVE to any bank
+    integer    t_read    = -100;         // last READ, and its bank
+    reg [1:0]  rd_bank   = 2'd0;
     initial for (i = 0; i < 4; i = i + 1) begin
         open_[i] = 1'b0; row_[i] = 0; t_act[i] = -100; t_pre[i] = -100;
     end
@@ -116,12 +123,16 @@ module sdram_model #(
                 if (open_[ba]) violation("ACTIVE to an open bank");
                 if (cyc - t_pre[ba] < T_RP) violation("PRECHARGE->ACTIVE < tRP");
                 if (cyc - t_act[ba] < T_RC) violation("ACTIVE->ACTIVE < tRC");
-                open_[ba] = 1'b1; row_[ba] = addr; t_act[ba] = cyc;
+                if (cyc - t_act_any < T_RRD) violation("ACTIVE->ACTIVE < tRRD");
+                open_[ba] = 1'b1; row_[ba] = addr; t_act[ba] = cyc; t_act_any = cyc;
                 activates = activates + 1;
             end
             4'b0101: begin // READ
                 if (!open_[ba]) violation("READ to a closed bank");
                 if (cyc - t_act[ba] < T_RCD) violation("ACTIVE->READ < tRCD");
+                if (cyc - t_read < bl) violation("READ cuts a read burst short");
+                if (rd_ap_cyc[ba] != -1) violation("READ to a bank that is auto-precharging");
+                t_read = cyc; rd_bank = ba;
                 for (k = 0; k < bl; k = k + 1) begin
                     // stage 0 is driven right after the NEXT edge, so a beat
                     // queued at cl-2 is on the bus from edge CL-1 to edge CL
@@ -134,6 +145,7 @@ module sdram_model #(
             4'b0100: begin // WRITE (first beat now)
                 if (!open_[ba]) violation("WRITE to a closed bank");
                 if (cyc - t_act[ba] < T_RCD) violation("ACTIVE->WRITE < tRCD");
+                if (cyc - t_read < cl + bl) violation("WRITE while read data is on the bus");
                 wr_addr = waddr(ba, row_[ba], addr[7:0]);
                 if (!dqm[0]) mem[wr_addr][7:0]   = dq[7:0];
                 if (!dqm[1]) mem[wr_addr][15:8]  = dq[15:8];
@@ -146,11 +158,17 @@ module sdram_model #(
             end
             4'b0010: begin // PRECHARGE (A10 = all banks)
                 for (b = 0; b < 4; b = b + 1)
-                    if (addr[10] || b == ba) begin open_[b] = 1'b0; t_pre[b] = cyc; end
+                    if (addr[10] || b == ba) begin
+                        if (open_[b] && cyc - t_act[b] < T_RAS) violation("ACTIVE->PRECHARGE < tRAS");
+                        if (open_[b] && rd_bank == b && cyc - t_read < bl) violation("PRECHARGE cuts a read burst short");
+                        open_[b] = 1'b0; t_pre[b] = cyc; rd_ap_cyc[b] = -1;
+                    end
             end
             4'b0001: begin // AUTO REFRESH
-                for (b = 0; b < 4; b = b + 1)
+                for (b = 0; b < 4; b = b + 1) begin
                     if (open_[b]) violation("REFRESH with a bank open");
+                    if (cyc - t_pre[b] < T_RP) violation("PRECHARGE->REFRESH < tRP");
+                end
                 last_ref = cyc;
                 refreshes = refreshes + 1;
             end
