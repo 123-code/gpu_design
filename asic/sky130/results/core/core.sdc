@@ -1,0 +1,8 @@
+create_clock -name clk -period 10 [get_ports clk]
+set_clock_uncertainty 0.25 [get_clocks clk]
+set_input_delay [expr 10 * 0.2] -clock clk [delete_from_list [all_inputs] [get_ports clk]]
+set_output_delay [expr 10 * 0.2] -clock clk [all_outputs]
+set_driving_cell -lib_cell sky130_fd_sc_hd__inv_2 -pin Y [delete_from_list [all_inputs] [get_ports clk]]
+set_load 0.033442 [all_outputs]
+set_max_transition 0.75 [current_design]
+set_max_fanout 10 [current_design]
