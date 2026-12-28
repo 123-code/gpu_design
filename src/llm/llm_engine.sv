@@ -196,7 +196,10 @@ module llm_engine (
     wire [16:0] qb_wr = qb_wsh + 17'd1;
     wire signed [15:0] qb_wq = qb_wr[16:1];
     wire signed [47:0] qb_wc = clip_sym(qb_wq, 7);
-    wire [7:0]  qb_wval = qb_wc[7:0];
+    reg  [7:0]  qb_wval;                 // (a cycle after qb_wsh: QB's write is a stage after s3)
+    reg         qb_we0;
+    reg  [8:0]  qb_waddr0;
+    reg  [2:0]  qb_byte0;
     reg [63:0] qb_q;
     always @(posedge clk) begin
         for (int k = 0; k < 8; k = k + 1)
@@ -1137,6 +1140,7 @@ module llm_engine (
     reg [15:0] s3_kabs;
     reg [16:0] sc_x;
     reg signed [5:0] sc_e;
+    reg        sc_ph, sc_fz, sc_f64, sc_f32, sc_f16;   // SCALE's step: compares (0) or step (1), and the compares
     reg        s1_sum_mode, s2_sum_mode;
     // pipeline of SUM and QUANT: s1 (sum / read), s2 (product), s3 (shift, store)
     reg        s1_v, s2_v, s3_v;
@@ -1221,7 +1225,7 @@ module llm_engine (
     // HJ_NEXT: the pipeline has drained (a cycle late, and only once HJ_NEXT has lasted a cycle)
     reg hj_drained;
     always @(posedge clk)
-        hj_drained <= hj_state == HJ_NEXT && !(s0_v || s0b_v || s0c_v || s1_v || s1r_v || s1s_v || s2_v || s3_v || s3_q || s4_q || s3_kv);
+        hj_drained <= hj_state == HJ_NEXT && !(s0_v || s0b_v || s0c_v || s1_v || s1r_v || s1s_v || s2_v || s3_v || s3_q || s4_q || s3_kv || qb_we0 || qb_we);
     // the scale byte's place and value, and the packed keys' or values' row, from the job's registers
     reg [9:0]  kvw_sc_addr, kvw_nb_base;
     reg [3:0]  kvw_sc_be;
@@ -1234,7 +1238,9 @@ module llm_engine (
         kvw_nb_base <= hj_u * 128 + (hj_kind == 2'd1 ? 10'd36 : 10'd0) + hj_head * 6;
     end
     always @(posedge clk) begin
-        kvw_we <= 1'b0; qb_we <= 1'b0; khb_we <= 1'b0;
+        kvw_we <= 1'b0; qb_we0 <= 1'b0; khb_we <= 1'b0;
+        // s3 -> s4: the query's byte, rounded and clipped, into QB
+        qb_we <= qb_we0; qb_waddr <= qb_waddr0; qb_byte <= qb_byte0; qb_wval <= qb_wc[7:0];
         s1_v <= 1'b0; s0_v <= 1'b0;
         begin
             if (hj_req && hj_state != HJ_IDLE) $display("llm_engine: a head job came while one was running");
@@ -1262,20 +1268,26 @@ module llm_engine (
                     else if (!sc_busy) begin
                         // amax * 4369 >> 11, as two levels of adds (4369 = 4096 + 256 + 16 + 1)
                         sc_x <= ((({13'd0, sc_a} << 12) + ({13'd0, sc_a} << 8)) + (({13'd0, sc_a} << 4) + {13'd0, sc_a})) >> 11;
-                        sc_e <= 0; sc_busy <= 1'b1; sc_ld <= 1'b0;
-                    end else if (sc_x == 0) begin
-                        hj_m <= 5'd16; hj_e <= -6'sd4; sc_busy <= 1'b0; hj_state <= HJ_QW;
-                    end else if (sc_x >= 64) begin
-                        sc_x <= sc_x >> 1; sc_e <= sc_e + 6'sd1;
-                    end else if (sc_x >= 32) begin
-                        hj_m <= (sc_mr == 32) ? 5'd16 : sc_mr[4:0];
-                        hj_e <= (sc_mr == 32) ? ((sc_er + 6'sd1 > 11) ? 6'sd11 : sc_er + 6'sd1) : ((sc_er > 11) ? 6'sd11 : sc_er);
-                        sc_busy <= 1'b0; hj_state <= HJ_QW;
-                    end else if (sc_x >= 16) begin
-                        hj_m <= sc_x[4:0]; hj_e <= (sc_e < -4) ? -6'sd4 : sc_e;
-                        sc_busy <= 1'b0; hj_state <= HJ_QW;
+                        sc_e <= 0; sc_busy <= 1'b1; sc_ld <= 1'b0; sc_ph <= 1'b0;
+                    end else if (!sc_ph) begin
+                        // each step in two cycles: sc_x's compares into flags, then the step on them
+                        sc_fz <= sc_x == 0; sc_f64 <= sc_x >= 64; sc_f32 <= sc_x >= 32; sc_f16 <= sc_x >= 16; sc_ph <= 1'b1;
                     end else begin
-                        sc_x <= sc_x << 1; sc_e <= sc_e - 6'sd1;
+                        sc_ph <= 1'b0;
+                        if (sc_fz) begin
+                            hj_m <= 5'd16; hj_e <= -6'sd4; sc_busy <= 1'b0; hj_state <= HJ_QW;
+                        end else if (sc_f64) begin
+                            sc_x <= sc_x >> 1; sc_e <= sc_e + 6'sd1;
+                        end else if (sc_f32) begin
+                            hj_m <= (sc_mr == 32) ? 5'd16 : sc_mr[4:0];
+                            hj_e <= (sc_mr == 32) ? ((sc_er + 6'sd1 > 11) ? 6'sd11 : sc_er + 6'sd1) : ((sc_er > 11) ? 6'sd11 : sc_er);
+                            sc_busy <= 1'b0; hj_state <= HJ_QW;
+                        end else if (sc_f16) begin
+                            hj_m <= sc_x[4:0]; hj_e <= (sc_e < -4) ? -6'sd4 : sc_e;
+                            sc_busy <= 1'b0; hj_state <= HJ_QW;
+                        end else begin
+                            sc_x <= sc_x << 1; sc_e <= sc_e - 6'sd1;
+                        end
                     end
                 end
                 HJ_QW: begin hj_i <= 0; hj_state <= HJ_QUANT; end
@@ -1330,8 +1342,8 @@ module llm_engine (
                         khb_we <= 1'b1; khb_waddr <= s2_i; khb_wdata <= hj_kq[15:0];
 
                     end else begin
-                        qb_we <= 1'b1; qb_waddr <= hj_u * 36 + hj_head * 6 + s2_i[5:3];
-                        qb_byte <= s2_i[2:0]; qb_wsh <= s2_prod >>> (SQ - 1);
+                        qb_we0 <= 1'b1; qb_waddr0 <= hj_u * 36 + hj_head * 6 + s2_i[5:3];
+                        qb_byte0 <= s2_i[2:0]; qb_wsh <= s2_prod >>> (SQ - 1);
                     end
                 end
             end
@@ -2047,7 +2059,7 @@ module llm_engine (
     always @(posedge clk) begin q_common <= (q_tok < COMMON); q_r <= (q_tok < COMMON) ? q_tok : q_tok - COMMON; end
     wire [20:0] q_chunk = q_common ? A_CLS_C + mulk(q_r[11:10], CLSC_CHUNK_W) : A_CLS_R + mulk(q_r[11:10], CLSR_CHUNK_W);
     wire [8:0]  q_mw = q_common ? (q_r[11:10] == CLSC_LAST ? CLSC_LAST_MW : 256) : (q_r[11:10] == CLSR_LAST ? CLSR_LAST_MW : 256);
-    wire [20:0] q_kvbase = kv_base({q_u, layer});
+    reg  [20:0] q_kvbase;                // kv_base({q_u, layer}): loaded where Q_KEYS is entered (Q_KW, Q_AO)
     // each state's stream request, worked out from the state and registered: the issue then
     // only loads rd_addr, rd_len and sr_mode from registers (q_hold gives them their cycle)
     reg [3:0]  rq_mode_c, rq_mode;
@@ -2204,7 +2216,7 @@ module llm_engine (
             Q_QKV: if (q_issued && q_ready) begin
                        stream_done(); mark(q_cb + 8'd1); kw_go <= 1'b1; go_to(Q_KW);
                    end
-            Q_KW: if (!kw_go && kw_idle_r) begin q_u <= 0; go_to(Q_KEYS); end
+            Q_KW: if (!kw_go && kw_idle_r) begin q_u <= 0; q_kvbase <= kv_base({3'd0, layer}); go_to(Q_KEYS); end
             // ---- attention, user by user
             Q_KEYS: if (!q_issued) begin
                         if (rq_go) begin au_u <= q_u; end
@@ -2216,7 +2228,7 @@ module llm_engine (
                       if (q_u == U - 1) begin
                           mark(q_cb + 8'd2); go_to(Q_WO);
                          
-                      end else begin q_u <= q_u + 3'd1; go_to(Q_KEYS); end
+                      end else begin q_u <= q_u + 3'd1; q_kvbase <= kv_base({q_u + 3'd1, layer}); go_to(Q_KEYS); end
                   end
             Q_WO: if (q_issued && q_ready) begin stream_done(); mark(q_cb + 8'd3); go_to(Q_G2); end
             Q_G2: if (q_issued && q_ready) begin stream_done(); nu_go <= 1'b1; nu_s2 <= n2s2; go_to(Q_N2); end
