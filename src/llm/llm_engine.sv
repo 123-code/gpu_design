@@ -450,9 +450,7 @@ module llm_engine (
     always @(posedge clk) begin
         d0_v <= 1'b0;
         ms_we <= 1'b0; cka_we <= 1'b0; ckb_we <= 1'b0; ebuf_we <= 1'b0;
-        if (reset) begin
-            sr_n <= 0; sr_len <= 0; sr_flush <= 1'b0;
-        end else if (rd_go) begin
+        if (rd_go) begin
             sr_n <= 0; sr_len <= rd_len;
             mw_in_m <= 1'b1; mw_m <= 0; mw_row <= 0; mw_w <= 0;
             mw_crow <= mt_crow0; mw_mlen <= mt_mlen0; mw_rem <= mt_rem0;
@@ -523,6 +521,9 @@ module llm_engine (
         end else if (sr_flush) begin
             ebuf_we <= 1'b1; ebuf_waddr <= sr_n[6:0] - 7'd1; ebuf_wdata <= sr_hi4; sr_flush <= 1'b0;
         end
+        if (reset) begin
+            sr_n <= 0; sr_len <= 0; sr_flush <= 1'b0;
+        end      // (last: only what it names is reset)
     end
 
     // ------------------------------------------------------------------
@@ -962,13 +963,13 @@ module llm_engine (
         sq_v <= sqa_v; sq_u <= sqa_u; sq_first <= sqa_first;
         if (sq_v) ss[sq_u] <= (sq_first ? 44'd0 : ss_rd) + {8'd0, sq_r};
         // ---- the row
-        if (reset) pp_run <= 1'b0;
-        else if (res_v && dp_kind == K_MAT) begin pp_run <= 1'b1; pp_u <= 0; end
+        if (res_v && dp_kind == K_MAT) begin pp_run <= 1'b1; pp_u <= 0; end
         else if (pp_run) begin
             pp_u <= pp_u + 4'd1;
             for (int i = 0; i < U - 1; i = i + 1) pp_acc[i] <= pp_acc[i + 1];
             if (pp_u == U - 1) pp_run <= 1'b0;
         end
+        if (reset) pp_run <= 1'b0;      // (last: only what it names is reset)
         if (res_v && dp_kind == K_MAT) begin
             for (int i = 0; i < U; i = i + 1) pp_acc[i] <= acc[i][23:0];
             pp_m <= ms_q[8 * res_row[1:0] +: 8];
@@ -1203,10 +1204,7 @@ module llm_engine (
     always @(posedge clk) begin
         kvw_we <= 1'b0; qb_we <= 1'b0; khb_we <= 1'b0;
         s1_v <= 1'b0; s0_v <= 1'b0;
-        if (reset) begin
-            hj_state <= HJ_IDLE; s0c_v <= 1'b0; s1r_v <= 1'b0; s1s_v <= 1'b0; s2_v <= 1'b0; s3_v <= 1'b0; s0b_v <= 1'b0; s3_q <= 1'b0; s4_q <= 1'b0; hj_quant_done <= 1'b0; sc_busy <= 1'b0;
-            sc_ld <= 1'b0; s3_kv <= 1'b0; hj_a <= 0;
-        end else begin
+        begin
             if (hj_req && hj_state != HJ_IDLE) $display("llm_engine: a head job came while one was running");
             case (hj_state)
                 HJ_IDLE: if (hj_req) begin
@@ -1320,6 +1318,10 @@ module llm_engine (
                 end
             end
         end
+        if (reset) begin
+            hj_state <= HJ_IDLE; s0c_v <= 1'b0; s1r_v <= 1'b0; s1s_v <= 1'b0; s2_v <= 1'b0; s3_v <= 1'b0; s0b_v <= 1'b0; s3_q <= 1'b0; s4_q <= 1'b0; hj_quant_done <= 1'b0; sc_busy <= 1'b0;
+            sc_ld <= 1'b0; s3_kv <= 1'b0; hj_a <= 0;
+        end      // (last: only what it names is reset)
     end
     wire hj_busy = (hj_state != HJ_IDLE) || hj_req;
 
@@ -1374,9 +1376,7 @@ module llm_engine (
     reg [43:0] nu_ss;
     always @(posedge clk) begin
         n1_v <= 1'b0;
-        if (reset) begin
-            nu_state <= 3'd0; n1b_v <= 1'b0; n1c_v <= 1'b0; n2_v <= 1'b0; n3_v <= 1'b0; n3b_v <= 1'b0; n4_v <= 1'b0;
-        end else begin
+        begin
             case (nu_state)
                 3'd0: if (nu_go) begin nu_u <= 0; nu_w <= 0; nu_q <= 0; res_nu_a <= 0; nu_state <= 3'd1; end
                 3'd1: begin nu_ss <= ss_rd; nu_state <= 3'd5; end
@@ -1420,6 +1420,9 @@ module llm_engine (
             n4_v <= n3b_v; n4_u <= n3b_u; n4_w <= n3b_w; n4_q <= n3b_q; n4_e <= n3b_e;
             n4_sv <= nu_s2[4:0] - 5'd10 + n3b_e[4:0];
         end
+        if (reset) begin
+            nu_state <= 3'd0; n1b_v <= 1'b0; n1c_v <= 1'b0; n2_v <= 1'b0; n3_v <= 1'b0; n3b_v <= 1'b0; n4_v <= 1'b0;
+        end      // (last: only what it names is reset)
     end
     // n4 -> n5: >> (s2 + e) - 1, s2 in 10..13 (llm_int), e in 0..18; n5 -> XB: rounded, clipped to
     // 8 bits; a quarter entry a cycle
@@ -1510,9 +1513,7 @@ module llm_engine (
     wire signed [47:0] eu_rc = clip_sym(e3b_r, 17);
     always @(posedge clk) begin
         e1_v <= 1'b0;
-        if (reset) begin
-            eu_busy <= 1'b0; e1b_v <= 1'b0; e2_v <= 1'b0; e2b_v <= 1'b0; e3_v <= 1'b0; e3s_v <= 1'b0; e3b_v <= 1'b0; e4_v <= 1'b0;
-        end else begin
+        begin
             if (eu_go) begin eu_busy <= 1'b1; eu_i <= 0; end
             else if (eu_busy && eu_i != 288) begin
                 e1_v <= 1'b1; e1_i <= eu_i; eu_i <= eu_i + 9'd1;
@@ -1535,6 +1536,9 @@ module llm_engine (
             e4_x <= eu_rc[17:0];
             if (e4_v && e4_i == 287) eu_busy <= 1'b0;
         end
+        if (reset) begin
+            eu_busy <= 1'b0; e1b_v <= 1'b0; e2_v <= 1'b0; e2b_v <= 1'b0; e3_v <= 1'b0; e3s_v <= 1'b0; e3b_v <= 1'b0; e4_v <= 1'b0;
+        end      // (last: only what it names is reset)
     end
 
     // ------------------------------------------------------------------
@@ -1611,12 +1615,12 @@ module llm_engine (
     reg        sm_go, sm_busy, sm_more;
     reg [8:0]  sm_t;
     reg [1:0]  sm_c;
-    reg        m1_v, m2_v, m2b_v, m3_v, m4_v, m5_v, m6_v;
+    reg        m1_v, m2_v, m2b_v, m3_v, m4_v, m4b_v, m5_v, m6_v;
     reg [7:0]  m2b_t;
     reg [1:0]  m2b_c;
     reg [7:0]  m2b_vs [0:1];
-    reg [7:0]  m1_t, m2_t, m3_t, m4_t, m5_t, m6_t;
-    reg [1:0]  m1_c, m2_c, m3_c, m4_c, m5_c, m6_c;
+    reg [7:0]  m1_t, m2_t, m3_t, m4_t, m4b_t, m5_t, m6_t;
+    reg [1:0]  m1_c, m2_c, m3_c, m4_c, m4b_c, m5_c, m6_c;
     reg [7:0]  m5_sh [0:1], m5_vs [0:1];
     reg        m7_v;
     reg [7:0]  m7_t;
@@ -1624,9 +1628,10 @@ module llm_engine (
     reg [12:0] m6_p [0:1];               // share * m
     reg signed [7:0] m6_s [0:1];         // its shift
     reg [16:0] m2_diff [0:1];
-    reg [7:0]  m2_vs [0:1], m3_vs [0:1], m4_vs [0:1];
+    reg [7:0]  m2_vs [0:1], m3_vs [0:1], m4_vs [0:1], m4b_vs [0:1];
     wire [32:0] m3_dp0 = mp0_r[32:0], m3_dp1 = mp1_r[32:0];
     reg [9:0]  m4_d [0:1];
+    reg [9:0]  m4b_d [0:1];              // a copy of m4_d: share_of's table, a ROM of it, sits behind a plain register
     reg [7:0]  sm_w [0:H-1];             // the position's weights
     // the share: rshift(EXP2[d % 32], d / 32 + 3); 0 once the shift passes 11
     function automatic [7:0] share_of(input [9:0] d);
@@ -1676,7 +1681,7 @@ module llm_engine (
             end
             if (m2_c == c) m2_kap[i] = kap[3 * i + c];
         end
-        m4_sh[i] = share_of(m4_d[i]);
+        m4_sh[i] = share_of(m4b_d[i]);
         // m7's value weight: the shift's rounding and clip (vw_shift, in two stages)
         m7_r[i] = m7_wpos[i] ? ((m7_wt[i] + 13'd1) >> 1) : ((|m7_wl[i][20:8]) ? 13'd255 : m7_wl[i][12:0]);
         m7_w[i] = (|m7_r[i][12:8]) ? 8'd255 : m7_r[i][7:0];
@@ -1694,9 +1699,7 @@ module llm_engine (
     end
     always @(posedge clk) begin
         m1_v <= 1'b0; a2b_we <= 1'b0;
-        if (reset) begin
-            sm_busy <= 1'b0; m2_v <= 1'b0; m2b_v <= 1'b0; m3_v <= 1'b0; m4_v <= 1'b0; m5_v <= 1'b0; m6_v <= 1'b0; m7_v <= 1'b0; m8_v <= 1'b0;
-        end else begin
+        begin
             if (sm_go) begin
                 sm_busy <= 1'b1; sm_t <= 0; sm_c <= 0; sm_more <= 1'b1;
                 for (int i = 0; i < H; i = i + 1) tot[i] <= 0;
@@ -1723,9 +1726,13 @@ module llm_engine (
                 m4_d[i] <= (|m3_r[i][12:10]) ? 10'd1023 : m3_r[i][9:0];
                 m4_vs[i] <= m3_vs[i];
             end
-            // m4 -> m5: the share
-            m5_v <= m4_v; m5_t <= m4_t; m5_c <= m4_c;
-            for (int i = 0; i < 2; i = i + 1) begin m5_sh[i] <= m4_sh[i]; m5_vs[i] <= m4_vs[i]; end
+            // m4 -> m4b: d again (yosys moves a case table's address register to its output: this
+            // one's D is a register, not the round and the clip)
+            m4b_v <= m4_v; m4b_t <= m4_t; m4b_c <= m4_c;
+            for (int i = 0; i < 2; i = i + 1) begin m4b_d[i] <= m4_d[i]; m4b_vs[i] <= m4_vs[i]; end
+            // m4b -> m5: the share
+            m5_v <= m4b_v; m5_t <= m4b_t; m5_c <= m4b_c;
+            for (int i = 0; i < 2; i = i + 1) begin m5_sh[i] <= m4_sh[i]; m5_vs[i] <= m4b_vs[i]; end
             // m5 -> m6: its total, and the value weight's product
             m6_v <= m5_v; m6_t <= m5_t; m6_c <= m5_c;
             for (int i = 0; i < 2; i = i + 1) begin
@@ -1749,8 +1756,11 @@ module llm_engine (
                 a2b_we <= 1'b1; a2b_waddr <= m8_t;
                 a2b_wdata <= {sm_w[5], sm_w[4], sm_w[3], sm_w[2], sm_w[1], sm_w[0]};
             end
-            if (sm_busy && !sm_more && !m1_v && !m2_v && !m2b_v && !m3_v && !m4_v && !m5_v && !m6_v && !m7_v && !m8_v) sm_busy <= 1'b0;
+            if (sm_busy && !sm_more && !m1_v && !m2_v && !m2b_v && !m3_v && !m4_v && !m4b_v && !m5_v && !m6_v && !m7_v && !m8_v) sm_busy <= 1'b0;
         end
+        if (reset) begin
+            sm_busy <= 1'b0; m2_v <= 1'b0; m2b_v <= 1'b0; m3_v <= 1'b0; m4_v <= 1'b0; m4b_v <= 1'b0; m5_v <= 1'b0; m6_v <= 1'b0; m7_v <= 1'b0; m8_v <= 1'b0;
+        end      // (last: only what it names is reset)
     end
     // the divisions (Go << 11) / tot, head by head, one bit a cycle
     reg        dv_go, dv_busy;
@@ -1763,8 +1773,7 @@ module llm_engine (
     wire [27:0] dv_try = {dv_rem[26:0], dv_num[27]};
     wire        dv_bit = (dv_try >= {4'd0, dv_d});
     always @(posedge clk) begin
-        if (reset) dv_busy <= 1'b0;
-        else if (dv_go) begin
+        if (dv_go) begin
             dv_busy <= 1'b1; dv_h <= 0; dv_n <= 5'd27; dv_rem <= 0; dv_num <= {1'b0, go_[0], 11'd0}; dv_q <= 0;
             dv_d <= tot[0];
         end else if (dv_busy) begin
@@ -1780,6 +1789,7 @@ module llm_engine (
                 end
             end else dv_n <= dv_n - 5'd1;
         end
+        if (reset) dv_busy <= 1'b0;      // (last: only what it names is reset)
     end
     // the output pass: u = clip(rshift(clip(vacc, 18 bits) * ro, so), 127), a value a cycle, into XB.
     // ro < 2^21 (tot >= 255): the product as two 18 x 12 halves, no 36 x 36 block
@@ -1822,8 +1832,7 @@ module llm_engine (
     reg ao_done_r;
     always @(posedge clk) ao_done_r <= !ao_go && ao_j == 36 && !(o1_v || o1a_v || o1b_v || o1c_v || o2_v || o2b_v || o3_v);
     always @(posedge clk) begin
-        if (reset) begin ao_busy <= 1'b0; o1_v <= 1'b0; o1a_v <= 1'b0; o1b_v <= 1'b0; o1c_v <= 1'b0; o2_v <= 1'b0; o2b_v <= 1'b0; o3_v <= 1'b0; end
-        else begin
+        begin
             o1_v <= 1'b0;
             if (ao_go) begin ao_busy <= 1'b1; ao_j <= 0; ao_l <= 0; ao_h <= 0; ao_c <= 0; end
             else if (ao_busy && ao_j != 36) begin
@@ -1850,6 +1859,7 @@ module llm_engine (
             o3_b <= ao_rc[7:0];
             if (ao_busy && ao_done_r) ao_busy <= 1'b0;
         end
+        if (reset) begin ao_busy <= 1'b0; o1_v <= 1'b0; o1a_v <= 1'b0; o1b_v <= 1'b0; o1c_v <= 1'b0; o2_v <= 1'b0; o2b_v <= 1'b0; o3_v <= 1'b0; end      // (last: only what it names is reset)
     end
     wire ao_write = o3_v;
 
@@ -1902,8 +1912,7 @@ module llm_engine (
     always @(*) kvw_raddr = wr_next ? ka1 : ka0;
     always @(posedge clk) begin
         wr_go <= 1'b0;
-        if (reset) begin kw_busy <= 1'b0; kw_wait <= 1'b0; end
-        else begin
+        begin
             if (kw_go) begin kw_busy <= 1'b1; kw_u <= 0; kw_part <= 0; kw_i <= 0; kw_wait <= 1'b0; end
             else if (kw_busy) begin
                 if (wr_next) kw_i <= kw_i + 6'd1;
@@ -1921,6 +1930,7 @@ module llm_engine (
                 end
             end
         end
+        if (reset) begin kw_busy <= 1'b0; kw_wait <= 1'b0; end      // (last: only what it names is reset)
     end
 
     // ------------------------------------------------------------------
@@ -2080,9 +2090,7 @@ module llm_engine (
         ckpt <= 1'b0; tok_valid <= 1'b0;
         if (q_issued && q_ready) q_issued <= 1'b0;
         if (rq_go && !reset) issue_rq();
-        if (reset) begin
-            go_to(Q_IDLE); running <= 1'b0; q_issued <= 1'b0; stream_done(); sr_mode <= SR_NONE; sr_oh <= 16'd1 << SR_NONE;
-        end else case (q_state)
+        case (q_state)
             Q_IDLE: if (start) begin
                 running <= 1'b1; steps <= nsteps; pos <= 0; pos24 <= 0; pos36 <= 0; pos39 <= 0;
                 stream_done(); go_to(Q_PLEN);
@@ -2195,6 +2203,9 @@ module llm_engine (
             end
             default: go_to(Q_IDLE);
         endcase
+        if (reset) begin
+            go_to(Q_IDLE); running <= 1'b0; q_issued <= 1'b0; stream_done(); sr_mode <= SR_NONE; sr_oh <= 16'd1 << SR_NONE;
+        end      // (last: only what it names is reset)
     end
 endmodule
 
