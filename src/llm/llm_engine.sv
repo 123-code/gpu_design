@@ -907,7 +907,7 @@ module llm_engine (
     reg [15:0] q3_abs;
     reg        q3_vrow;
     // q2_y narrowed for each use (the spec's clips)
-    wire signed [47:0] q2_c13 = clip_sym(q2_y, 12), q2_c16 = sat_tc(q2_y, 15), q2_c18 = clip_sym(q2_y, 17), q2_c10 = sat_tc(q2_y, 9);
+    reg        q2_o13, q2_u13, q2_o16, q2_u16, q2_o18, q2_u18, q2_o10, q2_u10;   // the clips' saturations (Q2)
     // Q2c: the clips registered (they are 8 LUTs deep), and the phase's operation a cycle later
     reg        q2c_v;
     reg [2:0]  q2c_u;
@@ -918,7 +918,6 @@ module llm_engine (
     reg signed [9:0]  q2_y10;                                    // -512..511
     reg signed [17:0] q2c_xold;
     reg signed [15:0] q2c_silu;
-    wire signed [15:0] q2_y16c = q2_c16[15:0];
     wire signed [18:0] q2_xsum = q2c_xold + q2_y18;
     wire signed [47:0] q2_xc = clip_sym(q2_xsum, 17);
     always @(posedge clk) rot_q <= rot[pp_ch[5:1]];                // pp_ch is set at the row's start
@@ -1041,6 +1040,12 @@ module llm_engine (
         // Q1c -> Q2: the rounding; the gate's SiLU
         q2_u <= q1c_u;
         q2_y <= (q1c_t + 33'sd1) >>> 1;
+        // the clips' saturations, on the value before its rounding (clip(round(t)) as compares on t:
+        // clip_sym high from 2^(k+1) - 1, low to -2^(k+1); sat_tc low to -2^(k+1) - 2)
+        q2_o13 <= q1c_t >= 33'sd8191;   q2_u13 <= q1c_t <= -33'sd8192;      // clip_sym(.., 12)
+        q2_o16 <= q1c_t >= 33'sd65535;  q2_u16 <= q1c_t <= -33'sd65538;     // sat_tc(.., 15)
+        q2_o18 <= q1c_t >= 33'sd262143; q2_u18 <= q1c_t <= -33'sd262144;    // clip_sym(.., 17)
+        q2_o10 <= q1c_t >= 33'sd1023;   q2_u10 <= q1c_t <= -33'sd1026;      // sat_tc(.., 9)
         q2_xold <= q1c_xold;
         q2_silu <= silu_rom[q1c_g + 10'sd512];
         // the word scores: the user's best so far (Q2), and whether this row beats it (Q2c)
@@ -1050,7 +1055,10 @@ module llm_engine (
         if (cls_take) begin best[cls_u] <= cls_y; arg[cls_u] <= cls_arg; end
         // Q2 -> Q2c: the clips
         q2c_u <= q2_u; q2c_y <= q2_y; q2c_xold <= q2_xold; q2c_silu <= q2_silu;
-        q2_y13 <= q2_c13[12:0]; q2_y16 <= q2_y16c; q2_y18 <= q2_c18[17:0]; q2_y10 <= q2_c10[9:0];
+        q2_y13 <= q2_o13 ? 13'sd4095 : q2_u13 ? 13'h1001 : q2_y[12:0];          // +-4095
+        q2_y16 <= q2_o16 ? 16'sd32767 : q2_u16 ? 16'h8000 : q2_y[15:0];         // 32767, -32768
+        q2_y18 <= q2_o18 ? 18'sd131071 : q2_u18 ? 18'h20001 : q2_y[17:0];       // +-131071
+        q2_y10 <= q2_o10 ? 10'sd511 : q2_u10 ? 10'h200 : q2_y[9:0];             // 511, -512
         // Q2c -> Q3: the operation of the phase
         q3_u <= q2c_u;
         q3_first <= (pp_row == 0);
