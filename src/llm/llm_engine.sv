@@ -190,7 +190,13 @@ module llm_engine (
     reg [8:0]  qb_raddr, qb_waddr;
     reg        qb_we;
     reg [2:0]  qb_byte;
-    reg [7:0]  qb_wval;
+    // the query's byte: s2's product >>> (SQ - 1), its low 17 bits (all the round and the 16-bit
+    // result read), registered; rounded and clipped on the way into QB (the same cycle as before)
+    reg [16:0] qb_wsh;
+    wire [16:0] qb_wr = qb_wsh + 17'd1;
+    wire signed [15:0] qb_wq = qb_wr[16:1];
+    wire signed [47:0] qb_wc = clip_sym(qb_wq, 7);
+    wire [7:0]  qb_wval = qb_wc[7:0];
     reg [63:0] qb_q;
     always @(posedge clk) begin
         for (int k = 0; k < 8; k = k + 1)
@@ -923,9 +929,10 @@ module llm_engine (
     wire        pp_buf = pp_h[0];
     // the PP's mode, decoded and registered by its Q4 writes (pp_mode is set at its stream's issue,
     // pp_blk at the row's start: both well before Q4)
-    reg         pp_rot, pm_qkv, pm_w13;
+    reg         pp_rot, pm_qkv, pm_w13, pm_cls, cls_first;
     always @(posedge clk) begin
         pm_qkv <= pp_mode == P_QKV; pm_w13 <= pp_mode == P_W13; pp_rot <= pp_mode == P_QKV && pp_blk != 2'd1;
+        pm_cls <= pp_mode == P_CLS; cls_first <= pp_base == 0 && pp_row == 0;     // (Q2c is 5 cycles after pp_row's load)
     end
     always @(posedge clk) begin
         pp_h <= rc_h; pp_c2 <= pp_c;
@@ -949,6 +956,13 @@ module llm_engine (
     wire signed [18:0] silu_r = ((q3_silu_prod >>> 13) + 19'sd1) >>> 1;
     wire signed [47:0] silu_c = clip_sym(silu_r, 7);
     wire signed [7:0]  silu_b = silu_c[7:0];
+    // (at Q4 only the product's bits >>> 13, its low 20, go into a register; the round and the
+    // clip are at Q5, into XB's write data, as silu_b's were at Q4 into q5_silu)
+    reg  [19:0] q5_spt;
+    wire [19:0] q5_sr = q5_spt + 20'd1;
+    wire signed [18:0] q5_sq = q5_sr[19:1];
+    wire signed [47:0] q5_sc = clip_sym(q5_sq, 7);
+    wire [7:0]  q5_sb = q5_sc[7:0];
     // the shared square (EU, PP; they never run together), and the sum-of-squares update
     wire signed [35:0] sq_r = mp0_r;
     reg        sq_v, sq_first, sqa_v, sqa_first;
@@ -1024,7 +1038,7 @@ module llm_engine (
         q2_silu <= silu_rom[q1c_g + 10'sd512];
         // the word scores: the user's best so far (Q2), and whether this row beats it (Q2c)
         best_q <= best[q2_u];
-        cls_take <= q2c_v && pp_mode == P_CLS && ((pp_base == 0 && pp_row == 0) || q2c_y > best_q);
+        cls_take <= q2c_v && pm_cls && (cls_first || q2c_y > best_q);
         cls_u <= q2c_u; cls_y <= q2c_y[31:0]; cls_arg <= pp_row + pp_base;
         if (cls_take) begin best[cls_u] <= cls_y; arg[cls_u] <= cls_arg; end
         // Q2 -> Q2c: the clips
@@ -1058,7 +1072,7 @@ module llm_engine (
         // Q4 -> Q5: write back what came from the products
         q5_tb <= 1'b0; q5_hj <= 1'b0; q5_xb <= 1'b0;
         // Q5's fields, loaded every cycle (used only with their flags)
-        q5_xb_u <= q4_u; q5_xb_a <= 8'd128 + pp_row[10:4]; q5_xb_be <= 8'd1 << pp_row[3:1]; q5_silu <= silu_b;
+        q5_xb_u <= q4_u; q5_xb_a <= 8'd128 + pp_row[10:4]; q5_xb_be <= 8'd1 << pp_row[3:1]; q5_spt <= q3_silu_prod >>> 13;
         q5_waddr <= {pp_buf, 7'd0} + q4_u * 12 + pp_ch[5:2]; q5_in <= {rot_o, rot_e, gb[q4_u]};
         q5_hj_kind <= pp_blk; q5_hj_head <= pp_h;
         if (q4_v) begin
@@ -1078,12 +1092,11 @@ module llm_engine (
             tb_wdata <= h4(q5_in[15:0], q5_in[31:16], q5_in[47:32], q5_in[63:48]);
         end
         if (q5_hj) begin hj_req <= 1'b1; hj_req_kind <= q5_hj_kind; hj_req_head <= q5_hj_head; end
-        if (q5_xb) begin xb_we[q5_xb_u] <= 1'b1; xb_waddr <= q5_xb_a; xb_be <= q5_xb_be; xb_wdata <= {8{q5_silu}}; end
+        if (q5_xb) begin xb_we[q5_xb_u] <= 1'b1; xb_waddr <= q5_xb_a; xb_be <= q5_xb_be; xb_wdata <= {8{q5_sb}}; end
     end
     reg        q5_tb, q5_hj, q5_xb;
     reg [2:0]  q5_xb_u;
     reg [7:0]  q5_xb_a, q5_xb_be;
-    reg [7:0]  q5_silu;
     reg [7:0]  q5_waddr;
     reg [63:0] q5_in;
     reg [1:0]  q5_hj_kind;
@@ -1318,7 +1331,7 @@ module llm_engine (
 
                     end else begin
                         qb_we <= 1'b1; qb_waddr <= hj_u * 36 + hj_head * 6 + s2_i[5:3];
-                        qb_byte <= s2_i[2:0]; qb_wval <= hj_q8;
+                        qb_byte <= s2_i[2:0]; qb_wsh <= s2_prod >>> (SQ - 1);
                     end
                 end
             end
