@@ -422,9 +422,6 @@ module llm_engine (
     always @(posedge clk) begin
         mw_nxt_crow <= (mw_rem > CHUNK) ? CHUNK : mw_rem[10:0];
         mw_nxt_mlen <= ((((mw_rem > CHUNK) ? CHUNK : mw_rem) + 13'd15) >> 2) & 9'h1fc;
-        // mw_mlen is read only while the multipliers come in (mw_in_m): outside, it follows the next
-        // chunk's, so it holds what the chunk's end gave it before (its enable one LUT, not the row's end)
-        if (!rd_go && !mw_in_m) mw_mlen <= mw_nxt_mlen;
         mt_crow0 <= (rqm_rows > CHUNK) ? CHUNK : rqm_rows[10:0];   // (the request's: held through its stream)
         mt_mlen0 <= (((rqm_rows > CHUNK) ? CHUNK : rqm_rows[10:0]) + 11'd15) >> 2 & 9'h1fc;
         mt_rem0 <= rqm_rows - 13'd1;
@@ -462,6 +459,10 @@ module llm_engine (
     always @(posedge clk) begin
         d0_v <= 1'b0;
         ms_we <= 1'b0; cka_we <= 1'b0; ckb_we <= 1'b0; ebuf_we <= 1'b0;
+        // mw_mlen is read only while the multipliers come in (mw_in_m): outside, it follows the next
+        // chunk's, so it holds what the chunk's end gave it before (its enable one LUT, not the row's
+        // end); a stream's start loads its first chunk's, below
+        if (!mw_in_m) mw_mlen <= mw_nxt_mlen;
         if (rd_go) begin
             sr_n <= 0; sr_len <= rd_len;
             mw_in_m <= 1'b1; mw_m <= 0; mw_row <= 0; mw_w <= 0;
