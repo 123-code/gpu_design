@@ -1,5 +1,5 @@
 `default_nettype none
-`timescale 1ns/1ns
+`timescale 1ns/10ps
 
 // The decode engine (src/llm/llm_engine.sv) with its SDRAM controller and the
 // SDRAM model at 108 MHz timing. The image comes from software/llm_engine.py
@@ -9,7 +9,9 @@
 // +out=FILE, which llm_engine.py compares. Prints the cycles each position took.
 module tb;
     reg clk = 0;
-    always #5 clk = ~clk;
+    // the board's case: 108 MHz, CAP 1, and a read word on the SDRAM's pins from 9.4 ns after the
+    // edge that sends it to 6.7 ns after the next (assumed: access 5.4, hold 2.7, a 4 ns round trip)
+    always #4.63 clk = ~clk;
     reg reset = 1;
     reg start = 0;
     reg [7:0] nsteps;
@@ -31,13 +33,14 @@ module tb;
         .wr_go(wr_go), .wr_addr(wr_addr), .wr_len(wr_len), .wr_next(wr_next), .wr_data(wr_data), .wr_be(wr_be),
         .tok_valid(tok_valid), .tok_user(tok_user), .tok_row(tok_row), .tok_pos(tok_pos),
         .ckpt(ckpt), .ckpt_id(ckpt_id), .ckpt_pos(ckpt_pos));
-    llm_sdram #(.CL(3), .T_RCD(3), .T_RP(3), .T_WR(2), .T_RFC(8), .T_REFI(1500), .INIT_CYCLES(200)) ctrl (
+    llm_sdram #(.CL(3), .CAP(1), .T_RCD(3), .T_RP(3), .T_WR(2), .T_RFC(8), .T_REFI(1500), .INIT_CYCLES(200)) ctrl (
         .clk(clk), .reset(reset), .init_done(sd_init), .busy(sd_busy),
         .rd_go(rd_go), .rd_addr(rd_addr), .rd_len(rd_len), .rd_valid(rd_valid), .rd_data(rd_data),
         .wr_go(wr_go), .wr_addr(wr_addr), .wr_len(wr_len), .wr_next(wr_next), .wr_data(wr_data), .wr_be(wr_be),
         .sdram_cke(cke), .sdram_cs_n(cs_n), .sdram_ras_n(ras_n), .sdram_cas_n(cas_n), .sdram_we_n(we_n),
         .sdram_ba(ba), .sdram_addr(addr), .sdram_dqm(dqm), .sdram_dq(dq));
-    sdram_model #(.ADDR_BITS(21), .T_RCD(3), .T_RP(3), .T_RC(7), .T_RAS(5), .T_RRD(2), .T_REFI_MAX(9 * 1500 + 100)) chip (
+    sdram_model #(.ADDR_BITS(21), .T_RCD(3), .T_RP(3), .T_RC(7), .T_RAS(5), .T_RRD(2), .T_REFI_MAX(9 * 1500 + 100),
+                  .D_AC(9.4), .D_OH(6.7)) chip (
         .clk(~clk), .cke(cke), .cs_n(cs_n), .ras_n(ras_n), .cas_n(cas_n), .we_n(we_n),
         .ba(ba), .addr(addr), .dqm(dqm), .dq(dq));
 

@@ -21,7 +21,7 @@ module tb;
         .O_sdram_ras_n(ras_n), .O_sdram_wen_n(we_n), .O_sdram_dqm(dqm), .O_sdram_addr(addr),
         .O_sdram_ba(ba), .IO_sdram_dq(dq));
     sdram_model #(.ADDR_BITS(21), .T_RCD(3), .T_RP(3), .T_RC(7), .T_RAS(5), .T_RRD(2),
-                  .T_REFI_MAX(9 * 1500 + 100)) chip (
+                  .T_REFI_MAX(9 * 1500 + 100), .D_AC(9.4), .D_OH(6.7)) chip (     // (the board's read timing, as llm_top's CAP 1 wants)
         .clk(sclk), .cke(cke), .cs_n(cs_n), .ras_n(ras_n), .cas_n(cas_n), .we_n(we_n),
         .ba(ba), .addr(addr), .dqm(dqm), .dq(dq));
 

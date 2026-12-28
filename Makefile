@@ -302,8 +302,10 @@ sim-stream:     ## Weight-streaming engine + SDRAM controller: random commands, 
 sim-llm-engine: ## The decode engine alone: stories15M for 8 users, every word and checkpoint bit for bit (Verilator, numpy, the 56 MB download). Usage: make sim-llm-engine ENGINE="--steps 40"
 	cd software && python3 llm_engine.py $(ENGINE)
 
-sim-llm-sdram:  ## The decode engine's SDRAM controller: random runs against a copy, 108 MHz timing, refresh between runs, requests raced with a refresh
+sim-llm-sdram:  ## The decode engine's SDRAM controller: random runs against a copy, 108 MHz timing, refresh between runs, requests raced with a refresh; an ideal bus, then the board's (CAP 1, the read word late on the pins)
 	$(IVERILOG) -g2012 -s tb -o sim_llm_sdram test/tb_llm_sdram.sv test/sdram_model.sv src/llm/llm_sdram.sv
+	$(VVP) sim_llm_sdram
+	$(IVERILOG) -g2012 -s tb -Ptb.CAP=1 -Ptb.HALF=4.63 -Ptb.D_AC=9.4 -Ptb.D_OH=6.7 -o sim_llm_sdram test/tb_llm_sdram.sv test/sdram_model.sv src/llm/llm_sdram.sv
 	$(VVP) sim_llm_sdram
 
 sim-llm-top:    ## The decode engine's board top without its PLL: the PC's W commands over the UART, each answered K, every word in the SDRAM

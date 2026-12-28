@@ -1,14 +1,24 @@
 `default_nettype none
-`timescale 1ns/1ns
+`timescale 1ns/10ps
 
 // llm_sdram.sv against test/sdram_model.sv at 108 MHz timing (CAS latency 3):
 // random reads and writes of random lengths, starts and byte masks, every
 // word checked against a copy, the protocol checked by the model, refresh
 // kept up on average, and how close a long read comes to a word a cycle.
-module tb;
+// By default an ideal bus and CAP 0; make sim-llm-sdram also runs the board's case: CAP 1, a
+// 9.26 ns clock, and a read word on the pins from D_AC after the SDRAM's clock edge to D_OH after
+// the next (the SDRAM's access and hold times plus the pins' round trip, all assumed).
+module tb #(
+    parameter integer CAP = 0,
+    parameter real HALF = 5.0,           // ns: half the clock
+    parameter real D_AC = 1.0,           // ns: sdram_model's read timing
+    parameter real D_OH = 1.0
+);
     localparam T_REFI = 1500;
     reg clk = 0;
-    always #5 clk = ~clk;
+    always #(HALF) clk = ~clk;
+    integer cyc_n = 0;                   // (cycles, not time: the clock is a parameter)
+    always @(posedge clk) cyc_n = cyc_n + 1;
     reg reset = 1;
 
     reg         rd_go = 0, wr_go = 0;
@@ -21,7 +31,7 @@ module tb;
     wire cke, cs_n, ras_n, cas_n, we_n;
     wire [1:0] ba; wire [10:0] addr; wire [3:0] dqm; wire [31:0] dq;
 
-    llm_sdram #(.CL(3), .T_RCD(3), .T_RP(3), .T_WR(2), .T_RFC(8), .T_REFI(T_REFI), .INIT_CYCLES(200)) dut (
+    llm_sdram #(.CL(3), .CAP(CAP), .T_RCD(3), .T_RP(3), .T_WR(2), .T_RFC(8), .T_REFI(T_REFI), .INIT_CYCLES(200)) dut (
         .clk(clk), .reset(reset), .init_done(init_done), .busy(busy),
         .rd_go(rd_go), .rd_addr(rd_addr), .rd_len(rd_len), .rd_valid(rd_valid), .rd_data(rd_data),
         .wr_go(wr_go), .wr_addr(wr_addr), .wr_len(wr_len), .wr_next(wr_next), .wr_data(wr_data), .wr_be(wr_be),
@@ -29,7 +39,8 @@ module tb;
         .sdram_ba(ba), .sdram_addr(addr), .sdram_dqm(dqm), .sdram_dq(dq));
     // a -6 part at 108 MHz: tRCD 18 ns, tRP 18, tRC 60, tRAS 42, tRRD 12 ns.
     // Refresh: 8 may be postponed, so the longest gap is 9 intervals.
-    sdram_model #(.ADDR_BITS(21), .T_RCD(3), .T_RP(3), .T_RC(7), .T_RAS(5), .T_RRD(2), .T_REFI_MAX(9 * T_REFI + 100)) chip (
+    sdram_model #(.ADDR_BITS(21), .T_RCD(3), .T_RP(3), .T_RC(7), .T_RAS(5), .T_RRD(2), .T_REFI_MAX(9 * T_REFI + 100),
+                  .D_AC(D_AC), .D_OH(D_OH)) chip (
         .clk(~clk), .cke(cke), .cs_n(cs_n), .ras_n(ras_n), .cas_n(cas_n), .we_n(we_n),
         .ba(ba), .addr(addr), .dqm(dqm), .dq(dq));
 
@@ -87,7 +98,7 @@ module tb;
                 if (seed[14]) @(posedge clk);
                 rd_addr <= a; rd_len <= n; rd_go <= 1;
                 @(posedge clk); rd_go <= 0;
-                got = 0; t0 = $time;
+                got = 0; t0 = cyc_n;
                 while (busy || got < n) begin
                     @(posedge clk);
                     if (rd_valid) begin
@@ -100,13 +111,13 @@ module tb;
                         end
                         got = got + 1;
                     end
-                    if ($time - t0 > 10 * 1000 * 1000) begin
+                    if (cyc_n - t0 > 1000 * 1000) begin
                         $display("read of %0d at %0d: stuck after %0d words", n, a, got); errors = errors + 1;
                         $finish;
                     end
                 end
                 if (n == 20000) begin
-                    words_long = words_long + n; cycles_long = cycles_long + ($time - t0) / 10;
+                    words_long = words_long + n; cycles_long = cycles_long + (cyc_n - t0);
                 end
             end
         end
@@ -124,16 +135,16 @@ module tb;
                 for (k = 0; k < n; k = k + 1) begin wvals[k] = $random; wbes[k] = 4'b1111; shadow[a + k] = wvals[k]; end
                 wr_addr <= a; wr_len <= n; wr_go <= 1;
                 @(posedge clk); wr_go <= 0;
-                t0 = $time;
+                t0 = cyc_n;
                 while (busy) begin
                     @(posedge clk);
-                    if ($time - t0 > 100 * 1000) begin $display("raced write of %0d words: stuck", n); errors = errors + 1; $finish; end
+                    if (cyc_n - t0 > 10 * 1000) begin $display("raced write of %0d words: stuck", n); errors = errors + 1; $finish; end
                 end
                 if (wk != n) begin $display("raced write of %0d words: %0d taken", n, wk); errors = errors + 1; end
             end else begin
                 rd_addr <= a - 21'h1000; rd_len <= n - 1; rd_go <= 1;      // the words just written
                 @(posedge clk); rd_go <= 0;
-                got = 0; t0 = $time;
+                got = 0; t0 = cyc_n;
                 while (busy || got < n - 1) begin
                     @(posedge clk);
                     if (rd_valid) begin
@@ -143,21 +154,22 @@ module tb;
                         end
                         got = got + 1;
                     end
-                    if ($time - t0 > 100 * 1000) begin $display("raced read of %0d words: stuck", n - 1); errors = errors + 1; $finish; end
+                    if (cyc_n - t0 > 10 * 1000) begin $display("raced read of %0d words: stuck", n - 1); errors = errors + 1; $finish; end
                 end
             end
         end
-        cycles = $time / 10;
+        cycles = cyc_n;
         $display("%0d words in long reads at %.4f words a cycle; %0d refreshes in %0d cycles (%0d owed by the rule)",
                  words_long, 1.0 * words_long / cycles_long, chip.refreshes, cycles, cycles / T_REFI);
         if (chip.refreshes + 8 < cycles / T_REFI) begin
             $display("refresh fell behind"); errors = errors + 1;
         end
         if (errors == 0 && chip.violations == 0 && dut.check_errors == 0)
-            $display("RESULT: PASS - llm_sdram: 400 random runs and 16 raced with a refresh exact, protocol clean, %.1f%% of a word a cycle on long reads",
-                     100.0 * words_long / cycles_long);
+            $display("RESULT: PASS - llm_sdram, CAP %0d, %.2f ns clock, reads on the pins %.1f to %.1f ns: 400 random runs and 16 raced with a refresh exact, protocol clean, %.1f%% of a word a cycle on long reads",
+                     CAP, 2.0 * HALF, D_AC, D_OH, 100.0 * words_long / cycles_long);
         else
-            $display("RESULT: FAIL - %0d wrong words, %0d protocol violations, %0d controller check errors", errors, chip.violations, dut.check_errors);
+            $display("RESULT: FAIL - llm_sdram, CAP %0d, %.2f ns clock, reads on the pins %.1f to %.1f ns: %0d wrong words, %0d protocol violations, %0d controller check errors",
+                     CAP, 2.0 * HALF, D_AC, D_OH, errors, chip.violations, dut.check_errors);
         $finish;
     end
 endmodule
