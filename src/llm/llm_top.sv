@@ -163,8 +163,7 @@ module llm_top #(
         l_wr_go <= 1'b0; e_start <= 1'b0; reply_k <= 1'b0; reply_d <= 1'b0;
         was_running <= running;
         if (was_running && !running) reply_d <= 1'b1;
-        if (reset) begin c_state <= C_IDLE; wrote <= 1'b0; end
-        else case (c_state)
+        case (c_state)
             C_IDLE: if (rx_valid) begin
                 if (rx_byte == "W") begin c_state <= C_ADDR; c_k <= 0; end
                 if (rx_byte == "S") c_state <= C_STEPS;
@@ -175,7 +174,7 @@ module llm_top #(
                     2'd1: l_wr_addr[15:8] <= rx_byte;
                     default: l_wr_addr[20:16] <= rx_byte[4:0];
                 endcase
-                if (c_k == 2'd2) begin c_state <= C_DATA; l_wi <= 0; l_bi <= 0; end
+                if (c_k == 2'd2) begin c_state <= C_DATA; l_wi <= 0; l_bi <= 0; l_ri <= 0; l_ri1 <= 6'd1; end
                 c_k <= c_k + 2'd1;
             end
             C_DATA: if (rx_valid) begin
@@ -184,7 +183,7 @@ module llm_top #(
                 if (l_bi == 2'd3) begin
                     lbuf[l_wi] <= {rx_byte, l_acc[31:8]};
                     l_wi <= l_wi + 6'd1;
-                    if (l_wi == 6'd63) begin c_state <= C_WRITE; l_ri <= 0; l_ri1 <= 6'd1; wrote <= 1'b0; end
+                    if (l_wi == 6'd63) begin c_state <= C_WRITE; wrote <= 1'b0; end   // (l_ri, l_ri1: 0, 1 since C_ADDR)
                 end
             end
             C_WRITE: begin
@@ -196,6 +195,7 @@ module llm_top #(
             C_RUN: if (sd_init && !running) begin e_start <= 1'b1; c_state <= C_IDLE; end
             default: c_state <= C_IDLE;
         endcase
+        if (reset) begin c_state <= C_IDLE; wrote <= 1'b0; end      // (last: only what it names is reset)
     end
 
     reg [23:0] blink;

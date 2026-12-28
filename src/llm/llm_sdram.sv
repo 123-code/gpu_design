@@ -80,6 +80,8 @@ module llm_sdram #(
     localparam S_INIT = 3'd0, S_IDLE = 3'd1, S_WAIT = 3'd2, S_RUN = 3'd3, S_DRAIN = 3'd4, S_REF = 3'd5;
     reg [2:0]  state;
     reg [4:0]  cnt;                      // cycles in this state (stops at 31: every wait below is 31 or less)
+    reg        cnt_clr;                  // the state started a cycle ago: cnt reads 0 (cnt_v), and is 1 next
+    wire [4:0] cnt_v = cnt_clr ? 5'd0 : cnt;
     reg [15:0] init_cnt;                 // power-up's 200 us
     reg        init_wait;                // init_cnt has reached INIT_CYCLES
     reg        ref_tick;                 // a refresh falls due in this cycle (ref_cnt at T_REFI - 1)
@@ -146,9 +148,9 @@ module llm_sdram #(
     wire       w_beat0 = (state == S_RUN) && (slot == 2'd0) && we_run && bmask[0];
     // the ends of the waits, and the refreshes paid: one where a REF goes out
     wire [4:0] drain_n    = we_run ? T_WR + T_RP : CL + CAP + T_RP;
-    wire       idle_ref   = (state == S_IDLE) && !req && (owed != 4'd0) && (cnt >= T_RP);
-    wire       drain_done = (state == S_DRAIN) && (cnt >= drain_n);
-    wire       ref_done   = (state == S_REF) && (cnt >= T_RFC - 1);
+    wire       idle_ref   = (state == S_IDLE) && !req && (owed != 4'd0) && (cnt_v >= T_RP);
+    wire       drain_done = (state == S_DRAIN) && (cnt_v >= drain_n);
+    wire       ref_done   = (state == S_REF) && (cnt_v >= T_RFC - 1);
     wire       ref_pay    = idle_ref || (drain_done && owed == 4'd8) || (ref_done && ref_left != 4'd0);
     // wr_next is a register: the same function of the state as w_beat0 || (wactive && wmask[wbeat]),
     // worked out a cycle ahead (checked against that in simulation), so the engine's and the
@@ -178,7 +180,7 @@ module llm_sdram #(
 
     always @(posedge clk) begin
         if (reset) begin
-            state <= S_INIT; cnt <= 5'd0; init_step <= 4'd0;
+            state <= S_INIT; cnt <= 5'd0; cnt_clr <= 1'b0; init_step <= 4'd0;
             init_cnt <= 16'd0; init_wait <= (INIT_CYCLES == 0); ref_tick <= 1'b0;
             cmd <= C_NOP; dq_oe <= 1'b0; sdram_dqm <= 4'b1111; sdram_ba <= 2'd0; sdram_addr <= 11'd0;
             ref_cnt <= 11'd0; owed <= 4'd0; ref_left <= 4'd0; resume <= 1'b0;
@@ -187,7 +189,8 @@ module llm_sdram #(
             rp_v <= {PIPE{1'b0}}; rd_valid <= 1'b0; pend <= 1'b0;
         end else begin
             cmd <= C_NOP;
-            if (cnt != 5'd31) cnt <= cnt + 5'd1;
+            cnt_clr <= 1'b0;
+            cnt <= cnt_clr ? 5'd1 : (cnt == 5'd31) ? cnt : cnt + 5'd1;
             if (!init_wait) begin
                 init_cnt <= init_cnt + 16'd1;
                 if ({1'b0, init_cnt} + 17'd1 >= INIT_CYCLES) init_wait <= 1'b1;
@@ -211,7 +214,7 @@ module llm_sdram #(
 
             // ---- wr_next for the next cycle: S_WAIT's last cycle (beat 0 of the first burst),
             // slot 3 before another burst (its beat 0), slot 0 (beat 1), beats 1 and 2 (beats 2, 3)
-            wr_next_r <= (state == S_WAIT && cnt >= T_RCD - 1 && we_run && bmask_pre[0])
+            wr_next_r <= (state == S_WAIT && cnt_v >= T_RCD - 1 && we_run && bmask_pre[0])
                       || (state == S_RUN && slot == 2'd3 && more && we_run && bmask[0])
                       || (state == S_RUN && slot == 2'd0 && we_run && bmask[1])
                       || (wactive && wbeat == 2'd1 && wmask[2])
@@ -232,17 +235,17 @@ module llm_sdram #(
                 S_INIT: begin
                     // 200 us, PRECHARGE ALL, 2 x AUTO REFRESH, LOAD MODE
                     if (init_step == 4'd0 && init_wait) begin
-                        cmd <= C_PRE; sdram_addr[10] <= 1'b1; cnt <= 5'd0; init_step <= 4'd1;
-                    end else if (init_step == 4'd1 && cnt >= T_RP) begin
-                        cmd <= C_REF; cnt <= 5'd0; init_step <= 4'd2;
-                    end else if (init_step == 4'd2 && cnt >= T_RFC) begin
-                        cmd <= C_REF; cnt <= 5'd0; init_step <= 4'd3;
-                    end else if (init_step == 4'd3 && cnt >= T_RFC) begin
+                        cmd <= C_PRE; sdram_addr[10] <= 1'b1; cnt_clr <= 1'b1; init_step <= 4'd1;
+                    end else if (init_step == 4'd1 && cnt_v >= T_RP) begin
+                        cmd <= C_REF; cnt_clr <= 1'b1; init_step <= 4'd2;
+                    end else if (init_step == 4'd2 && cnt_v >= T_RFC) begin
+                        cmd <= C_REF; cnt_clr <= 1'b1; init_step <= 4'd3;
+                    end else if (init_step == 4'd3 && cnt_v >= T_RFC) begin
                         // burst 4, sequential, CAS latency CL, burst writes
                         cmd <= C_MRS; sdram_ba <= 2'd0;
                         sdram_addr <= {4'b0000, CL[2:0], 1'b0, 3'b010};
-                        cnt <= 5'd0; init_step <= 4'd4;
-                    end else if (init_step == 4'd4 && cnt >= T_MRD) begin
+                        cnt_clr <= 1'b1; init_step <= 4'd4;
+                    end else if (init_step == 4'd4 && cnt_v >= T_MRD) begin
                         state <= S_IDLE;
                     end
                 end
@@ -258,17 +261,17 @@ module llm_sdram #(
                         sdram_ba   <= req_a[9:8];
                         sdram_addr <= req_a[20:10];
                         open <= 1'b1;
-                        cnt <= 5'd0; state <= S_WAIT;
+                        cnt_clr <= 1'b1; state <= S_WAIT;
                     end else if (idle_ref) begin
                         // nothing to do: pay a refresh now
                         cmd <= C_REF; ref_left <= 4'd0;
-                        cnt <= 5'd0; state <= S_REF;
+                        cnt_clr <= 1'b1; state <= S_REF;
                     end
                 end
 
                 S_WAIT: begin
                     last <= first + {2'd0, run_n} - 21'd1;    // (the same value again on a resume)
-                    if (cnt >= T_RCD - 1) begin               // the READ/WRITE goes out at ACT + T_RCD
+                    if (cnt_v >= T_RCD - 1) begin               // the READ/WRITE goes out at ACT + T_RCD
                         bmask <= bmask_pre;
                         slot <= 2'd0; state <= S_RUN;
                     end
@@ -301,7 +304,7 @@ module llm_sdram #(
                         open <= 1'b1;
                     end
                     if (slot == 2'd3 && !more) begin
-                        cnt <= 5'd0; state <= S_DRAIN;
+                        cnt_clr <= 1'b1; state <= S_DRAIN;
                     end
                 end
 
@@ -310,7 +313,7 @@ module llm_sdram #(
                 S_DRAIN: begin
                     if (!wactive) dq_oe <= 1'b0;
                     if (drain_done) begin
-                        cnt <= 5'd0;
+                        cnt_clr <= 1'b1;
                         if (owed == 4'd8) begin
                             // a run paused for 8 refreshes: do them, then go on
                             resume <= (ptr[20:2] <= last[20:2]);
@@ -321,9 +324,9 @@ module llm_sdram #(
                 end
 
                 S_REF: if (ref_done) begin
-                    cnt <= 5'd0;
+                    cnt_clr <= 1'b1;
                     if (ref_left != 4'd0) begin
-                        cmd <= C_REF; ref_left <= ref_left - 4'd1; cnt <= 5'd0;
+                        cmd <= C_REF; ref_left <= ref_left - 4'd1; cnt_clr <= 1'b1;
                     end else if (resume) begin
                         resume <= 1'b0;
                         cmd <= C_ACT; sdram_ba <= ptr[9:8]; sdram_addr <= ptr[20:10];
