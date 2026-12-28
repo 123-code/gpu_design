@@ -4,13 +4,16 @@
 // ============================================================================
 // Tang Nano 20K top for the decode engine: stories15M for 8 users, alone.
 //
-// 27 MHz crystal -> rPLL -> CLK_HZ: 81 MHz by default (27 x 3 / 1; VCO 648 MHz). Every path of
-// oss_build/build_llm.sh's routed design closes at 84.5 MHz at the slow corner (oss_build/sta.py)
-// if a multiplier without registers takes the 4 ns sta.py assumes; at 6 ns it would be 72.9, and
-// 67.5 MHz (FBDIV 4, IDIV 1, CLK_HZ 67500000) would be the setting. 108 MHz (FBDIV 3) is what the
-// SDRAM's bandwidth allows. The engine and its SDRAM controller run on it;
-// the SDRAM gets the inverted clock, as in src/top.sv (the pins' timing is not
-// checked by any tool here).
+// 27 MHz crystal -> rPLL -> CLK_HZ: 108 MHz by default (27 x 4 / 1; VCO 864 MHz), where the SDRAM's
+// bandwidth is the engine's only limit. Every path of oss_build/build_llm.sh's routed design closes at
+// 113.8 MHz at the slow corner (oss_build/sta.py; with nextpnr seeds 5 and 13, 108.5 and 108.5). Every
+// multiplier has its own input and output registers on, so no path goes through a multiply: the
+// result is the same with the multiply taken as 6 ns as at 4, and what is assumed is the registers'
+// setup and clock-to-output (0.5 ns) and that the multiply fits between them, which neither tool
+// checks. The engine and its SDRAM controller run on it; the SDRAM gets the inverted clock, as in
+// src/top.sv. The SDRAM's pins are not timed by any tool here: at 108 MHz a read has half a cycle,
+// 4.6 ns, for the clock's way out, the SDRAM's access and the data's way back (llm_sdram's CAP
+// samples it a cycle later, at a cycle more a run).
 //
 // UART (115200 8N1 unless BAUD says otherwise), the PC talks first:
 //   'W' a0 a1 a2 then 256 bytes   write 64 words at word address a (each
@@ -21,9 +24,9 @@
 // LEDs (active low): 0 SDRAM ready, 1 running, 2 a word went out.
 // ============================================================================
 module llm_top #(
-    parameter CLK_HZ = 81000000,
+    parameter CLK_HZ = 108000000,
     parameter BAUD   = 115200,
-    parameter FBDIV  = 2,                // 27 MHz x (FBDIV + 1) / (IDIV + 1)
+    parameter FBDIV  = 3,                // 27 MHz x (FBDIV + 1) / (IDIV + 1)
     parameter IDIV   = 0,
     parameter ODIV   = 8,                // VCO = CLKOUT x ODIV (500..1250 MHz)
     parameter SDRAM_INIT = CLK_HZ / 5000,    // 200 us
@@ -123,8 +126,7 @@ module llm_top #(
     reg [1:0] push_i;
     always @(posedge sys_clk) begin
         tx_start <= 1'b0;
-        if (reset) begin txq_w <= 0; txq_r <= 0; push_n <= 0; push_i <= 0; end
-        else begin
+        begin
             if (push_n != 0) begin
                 txq[txq_w] <= push_b[push_i]; txq_w <= txq_w + 6'd1; push_i <= push_i + 2'd1; push_n <= push_n - 3'd1;
             end else if (tok_valid) begin
@@ -139,6 +141,7 @@ module llm_top #(
                 tx_byte <= txq[txq_r]; txq_r <= txq_r + 6'd1; tx_start <= 1'b1;
             end
         end
+        if (reset) begin txq_w <= 0; txq_r <= 0; push_n <= 0; push_i <= 0; end      // (last: only what it names is reset)
     end
     // uart_tx takes a cycle to raise tx_busy
     reg tx_wait;
