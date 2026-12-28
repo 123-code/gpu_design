@@ -1,5 +1,5 @@
 `default_nettype none
-`timescale 1ns/1ns
+`timescale 1ns/10ps
 
 // Behavioural model of the GW2AR-18's in-package SDR SDRAM (2M x 32: 4 banks
 // x 2048 rows x 256 columns), for simulation only.
@@ -7,7 +7,8 @@
 // It decodes the standard command set on its own clock (the controller runs
 // it 180 degrees out of phase with sys_clk, as the board does), honours the
 // mode register's burst length and CAS latency, applies DQM byte masks on
-// writes, and drives read data CL clocks after READ. It also CHECKS the
+// writes, and drives read data CL clocks after READ, leaving off the bus the
+// bytes whose DQM was high two clocks before (the read mask's latency). It also CHECKS the
 // protocol, so a controller bug fails the simulation instead of silently
 // reading garbage: access before LOAD MODE, READ/WRITE to a closed bank,
 // ACTIVE to an open bank, ACTIVE->READ/WRITE sooner than tRCD, PRECHARGE->
@@ -16,6 +17,11 @@
 // that cuts a read burst short, a WRITE while read data is on the bus, and a
 // missed refresh deadline. Violations print "SDRAM PROTOCOL" and count in
 // `violations`.
+//
+// Read timing (D_AC, D_OH, in ns, as the controller's pins see it): a beat's word is on the bus
+// from D_AC after the clock edge that sends it until D_OH after the next one, and X between when
+// D_OH < D_AC; on a board, D_AC is the SDRAM's access time plus the clock's way out and the data's
+// way back, D_OH its hold time plus the same. The default, 1 and 1, is an ideal bus.
 //
 // Storage is sparse: only the low ADDR_BITS of the {bank,row,col} word
 // address are kept (64K words by default), which is plenty for the tests.
@@ -26,7 +32,9 @@ module sdram_model #(
     parameter T_RC        = 3,
     parameter T_RAS       = 2,
     parameter T_RRD       = 1,
-    parameter T_REFI_MAX  = 1000000  // refresh deadline (clocks), checked
+    parameter T_REFI_MAX  = 1000000, // refresh deadline (clocks), checked
+    parameter real D_AC   = 1.0,     // ns: a beat's word is valid this long after its edge
+    parameter real D_OH   = 1.0      // ns: and held this long after the next edge
 ) (
     input  wire        clk,
     input  wire        cke,
@@ -68,7 +76,17 @@ module sdram_model #(
     initial for (i = 0; i < 8; i = i + 1) rd_v[i] = 1'b0;
     reg [31:0] dq_out;
     reg        dq_oe = 1'b0;
-    assign #1 dq = dq_oe ? dq_out : 32'bz;
+    reg [3:0]  dqm_d1 = 4'b1111;         // DQM at the last edge
+    reg [3:0]  dq_be  = 4'b0000;         // the bytes of this beat that DQM let out
+    // the bus: a beat D_AC after its edge, the last one gone D_OH after it (X between); in the
+    // en ? value : z form both simulators take for a tristate
+    reg [31:0] drv_val = 32'd0;
+    reg [3:0]  drv_en  = 4'b0000;        // the bytes the model drives
+    reg        drv_bad = 1'b0;           // the word is changing: from D_OH to D_AC after an edge
+    reg [3:0]  en_last = 4'b0000;        // the last beat's bytes
+    reg [3:0]  nen;
+    assign dq = {drv_en[3] ? (drv_bad ? 8'bx : drv_val[31:24]) : 8'bz, drv_en[2] ? (drv_bad ? 8'bx : drv_val[23:16]) : 8'bz,
+                 drv_en[1] ? (drv_bad ? 8'bx : drv_val[15:8])  : 8'bz, drv_en[0] ? (drv_bad ? 8'bx : drv_val[7:0])   : 8'bz};
 
     // write burst in progress
     integer    wr_left = 0;
@@ -96,6 +114,14 @@ module sdram_model #(
         // drive the read pipeline
         dq_oe  <= rd_v[0];
         dq_out <= rd_data[0];
+        dq_be  <= ~dqm_d1;               // the beat after this edge is the one DQM two edges back masks
+        nen = {4{rd_v[0]}} & ~dqm_d1;
+        if ((nen != 4'd0 || en_last != 4'd0) && D_OH < D_AC) begin
+            drv_bad <= #(D_OH) 1'b1; drv_en <= #(D_OH) en_last | nen;
+        end
+        drv_bad <= #(D_AC) 1'b0; drv_en <= #(D_AC) nen; drv_val <= #(D_AC) rd_data[0];
+        en_last = nen;
+        dqm_d1 <= dqm;
         for (k = 0; k < 7; k = k + 1) begin rd_v[k] = rd_v[k+1]; rd_data[k] = rd_data[k+1]; end
         rd_v[7] = 1'b0;
         // auto-precharge after a read burst

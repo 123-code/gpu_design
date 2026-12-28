@@ -54,12 +54,19 @@ This is what an SM's CTA scheduler does, at a scale of two SMs.
   (`WINDOW = 8` blocks past the oldest unfinished one) records them until the
   blocks before them are done. Issue is in order, so the oldest unfinished
   block is always running and this cannot deadlock.
+- **The next header changes nothing until its launch.** The dispatcher takes
+  gridDim during the reset before a run. It used to follow the header itself,
+  so a launch with more blocks than the one before it started some of them
+  while its program was still arriving. The [language
+  model](#a-language-model-on-the-simulated-chip) found that.
 
 `make sim-grid` launches 9 blocks of `software/grid_kernel.asm`. Low blocks
 are deliberately the slow ones, so one core sits on block 0 while the other
 works through later blocks, some of which finish first. The test checks every
 block's result, that the reply is in blockIdx order, that each block was
-issued exactly once, and that both cores got work (4 and 5 blocks).
+issued exactly once, and that both cores got work (3 and 6 blocks). Then it
+launches 1 block, sends a load frame and launches 9 blocks again, and no core
+may start anything in between.
 
 ---
 
@@ -697,10 +704,255 @@ What it does not do:
 
 ---
 
+## A language model on the simulated chip
+
+`make sim-llm` lets stories15M write on the RTL. It is a small Llama trained
+on children's stories, from Andrej Karpathy's llama2.c: 15.2 million weights,
+6 layers, 6 heads. The first run downloads it (56 MB) and fits it to the chip.
+With one user the words appear as the chip finds them, one every second or two:
+
+> Once upon a time, there was a little girl named Lily. She loved to play
+> outside in the sunshine. One day, she saw a big, yellow sunflower in the
+> garden. It was so pretty! She wanted to touch it, but her mommy said it was
+> too high up.
+
+| Runs on the chip (`SMV`) | Runs on the host (`software/llm.py`) |
+|---|---|
+| all feed-forward and attention matrices, the word scores | word embeddings, RMSNorm, SiLU, residual sums, scaling to and from 8 bits |
+| attention itself: every score and every weighted sum | the rotary rotation, softmax, picking the next word |
+
+The chip's part is about 98% of the multiplications. Attention needed no new
+hardware: the key/value cache lives in global memory, and the engine reads it
+as if it were weights. For the scores the keys are the matrix, for the sums
+the values are.
+
+The configuration is the streaming board's, with all 8 MB of SDRAM. The model
+continues from the chip's answers, and after every launch all of both data
+memories is compared with a bit-exact reference.
+
+| Stories of up to 200 words, launch to done | 1 user | 4 users |
+|---|---|---|
+| cycles for one more word, for every user | 1,316,551 | 1,646,385 |
+| of which attention over the cache | 8% | 26% |
+| words per second at 54 MHz, all users together | 41 | 131 |
+
+The weights are shared between users, the caches are not. Four users take 1.25
+times the cycles of one, so together they get 3.2 times the words. Attention's
+part grows with the length of the text.
+
+**Fitting 8 MB.** Weights are int4, rounded so that later weights make up for
+the error of earlier ones (GPTQ). Of the 32,000 words in the table, 23,100
+have nearly the same row, as if training never touched them. Together they get
+0.001% of the probability, so they are left out. The 3,584 likeliest words
+keep int8 rows, which helps more than spending that memory on the layers.
+Weights then take 4.78 MB, and the caches of four users 3.54 MB, for the
+model's full 256 positions. On 1,536 words of new text the chip's integers
+pick the original's likeliest word 85.6% of the time, and perplexity goes from
+3.06 to 3.34 (`llm.py --eval`). A story starts like the original's and then
+takes its own turn, no less coherent.
+
+"Word" here is a token: a word, a piece of one, or a punctuation mark.
+
+What this does not show:
+
+- **The host's share is not in the cycles**, and its data goes straight into
+  the simulated memories. A board could not work this way: 53 KB per word is
+  4.6 s on the 115,200 baud link, for 0.02 s of computing. The
+  [decode engine](#a-decode-engine-with-no-host) below does all of it on chip.
+- **Nothing ran on hardware.** The tokens/s are simulated cycles at the
+  board's clock.
+- **Size.** 15 million weights is what fits in this SDRAM. The model tells
+  stories and nothing else.
+
+`make regress` leaves this out, because of the download.
+
+---
+
+## A decode engine with no host
+
+`src/llm/llm_engine.sv` runs stories15M for 8 users in step by itself: no
+host, no cores. Per position it takes the 8 users' input words through the
+embedding, 6 layers (norm; q, k, v with the rotary rotation and a Hadamard
+rotation; a 4-bit key/value cache; an integer softmax; wo and the residual;
+norm; w1/w3, SiLU, w2 and the residual), the last norm and 7,000 word scores,
+and puts out each user's next word: its prompt's, or the likeliest.
+`llm_top.sv` puts it on the Tang Nano 20K with its own SDRAM controller
+(`llm_sdram.sv`) and a UART that loads the image and starts a run.
+
+The arithmetic is `software/llm_int.py`, an all-integer stories15M: int4
+weights with an 8-bit multiplier per row (int8 rows for the 3,584 commonest
+words), 8-bit inputs, 4-bit keys and values with a scale per position and
+head, and tables for exp2, 1/sqrt and SiLU. On 4,096 words of new stories it
+picks the original's likeliest word 84.0% of the time, KL divergence 0.16,
+perplexity 3.24 against the original's 2.81. Its `Engine` class runs from
+the same SDRAM image as the RTL, and `make sim-llm-engine` compares the two
+bit for bit: every word, and the engine's memories at 63 checkpoints a
+position.
+
+| Measured in simulation (Verilator), 8 users | |
+|---|---|
+| a whole story, 255 positions | every word and all 16,065 checkpoints equal to the model |
+| cycles | 425.9 M, 1.67 M a position (1.20 M at the first, 2.15 M at the last), with the board's CAP 1 and the read word late on the pins |
+| share of the SDRAM's one word a cycle | 96% |
+| words per second, all users together | 517 at 108 MHz (the board's clock), 388 at 81 MHz, 259 at 54 MHz |
+
+**Where the time goes: the SDRAM, by design.** Every weight word that comes in
+feeds 8 users x 8 lanes of multipliers in the cycle it arrives, so the weights
+(4.55 MB) are read once a position for all users; each user's cache is read
+once. The rest (norms, rotations, softmax, the head jobs) works on a row's
+results while the next row streams in, or in short passes between streams:
+about 4% of the cycles in all.
+
+**The ceiling on this board.** A position must move about 1.14 M 32-bit
+words of weights, and 450 more for every user and every position in the
+caches, over the SDRAM's 32 pins. At 108 MHz that allows 539 words (tokens) a
+second for 8 users over a 256-position story; the engine gets 517. Past that:
+
+- a faster SDRAM clock: the board runs the engine and its SDRAM at 108 MHz,
+  and whether the GW2AR-18's own SDRAM goes faster (or reads at 108 MHz in
+  the half cycle it gets, below) is not checked here;
+- more users per weight read: the caches of 8 users x 256 positions fill the
+  3.7 MB the weights leave, so more users means shorter stories;
+- fewer bits per weight or cache value: a new fit, and a quality cost;
+- the word scores are 1.52 MB of the 4.55 MB a position reads.
+
+**Fitting the GW2AR-18.** The first version needed 193% of its LUTs. What
+brought it down, roughly in order of size:
+
+- `(* no_rw_check *)` on every block RAM. Without it yosys builds
+  read-during-write bypass logic for each one: 2,650 flip-flops here. No
+  memory in the engine reads a word in the cycle it writes it.
+- All 8 users' multiplies in DSP blocks (64 MULT9X9), and the norm, the
+  embedding, the softmax, the rotation, SiLU and the output pass sharing four
+  18x18s by phase. nextpnr counts an 18x18 as two 9x9 sites and a 36x36 as
+  eight, and stalls well before all 96 are used (84 placed in a test, 93 did
+  not).
+- Every multiplier's own input and output registers (AREG, BREG, OUT_REG)
+  hold its operands and its product: the datapath's 64 took 1,400 flip-flops
+  out of the fabric, and the shared ones' users read the product from the
+  multiplier's output register, so no path goes through a multiply.
+- int8 rows stored as pairs of words, the low nibbles and then the high, so
+  every lane takes byte j of its inputs, as for int4.
+- Byte- and lane-enable writes into the input, residual, query and cache
+  buffers, instead of gathering whole words in registers.
+- The values' weighted sum lives in the scores' block RAM during the values
+  pass; a norm's gains share the key and query gains' blocks.
+- Counters, shift-and-add and bit tests in place of divisions by constants,
+  constant multiplies in DSPs, comparator clips and 48-bit shifters.
+- 2 softmax lanes, a 1-lane divider and output pass, a 2-lane norm, at about
+  2% more cycles.
+
+The SDRAM controller had a race the random tests never hit: a request that
+came in the cycle a refresh started was dropped, and the engine waited
+forever (at position 22 of a 40-position run). Requests that come outside
+the idle state now wait for it; `make sim-llm-sdram` aims 16 requests at that
+cycle, and the old controller fails them. Two more, found by reading it: DQM
+was never lowered for a read, so on a board the SDRAM would have masked
+every word it was asked for (the testbenches' SDRAM model now does what the
+chip does with DQM, and the old controller fails it); and a refresh that fell
+due in the cycle one was paid was dropped, which its test never hit.
+
+The norm's reciprocal square root table needed up to 20 bits for its first
+17 entries, and its ROM has 17: the RTL kept the low bits where the model had
+the whole value, for a sum of squares of 16 or less. No run reached them. The
+table now stops at 2^17 - 1 in the model as well.
+
+**On the board.** `oss_build/build_llm.sh` synthesizes, places and routes
+`llm_top` and times every path with `oss_build/sta.py`; `PACK=1` also writes
+the bitstream (gowin_pack takes it). Nothing here has run on hardware.
+
+| yosys 0.71, nextpnr-himbaechel 0.11, placed and routed | decode engine | available |
+|---|---|---|
+| LUT4 | 13,046 (62%) | 20,736 |
+| ALU | 4,504 (28%) | 15,552 |
+| DFF | 9,406 (60%) | 15,552 |
+| BSRAM | 46 (100%) | 46 |
+| RAM16SDP4 | 54 (8%) | 648 |
+| MULT18X18 / MULT9X9 | 6 / 67 | 48 / 96 |
+| every path, slow / typical corner | 112.4 / 119.2 MHz | |
+| the same with nextpnr seeds 5 and 13 | 121.5 / 131.7, 112.2 / 116.9 MHz | |
+| with the multiply taken as 6 ns, not 4 | the same, on all three | |
+| sys_clk Fmax as nextpnr reports it | 150.5 MHz | |
+| the clock llm_top's PLL makes | 108 MHz | |
+
+At 108 MHz the engine makes 517 tokens a second for its 8 users: the
+simulation's cycles at the board's clock, where the SDRAM's bandwidth (539)
+is the only limit. Every path closes at the slow corner on all three
+placements tried: with 0.36 ns to spare on `build_llm.sh`'s own, and 0.35 on
+the closest of the other two. No path goes through a multiply: every multiplier has its own
+input and output registers on, so a slower multiply would not change these.
+What is still assumed is those registers' setup and clock-to-output (0.5 ns),
+and that the multiply fits between them; neither tool has Gowin's timing for
+it.
+
+The SDRAM's pins are not timed by either tool, and they matter more at 108
+MHz. With the SDRAM on the inverted clock, a read word has half a cycle,
+4.6 ns, from the SDRAM's clock edge to the controller's (9 ns at 54; see
+[Board fit](#board-fit)); a CAS-latency-3 SDRAM's access time is longer than
+that alone. So the board samples it a cycle later (`llm_sdram`'s CAP 1, a
+cycle more a run). The testbenches' SDRAM model can put the word on the bus
+late, from D_AC after its clock edge to D_OH after the next: with a typical
+5.4 ns access and 2.7 ns hold (this chip's are not at hand), CAP 1 reads
+every word right for a round trip through the pins of 2.0 to 8.0 ns (tried
+in steps; 1.5 and 8.5 fail), and CAP 0 for none. `make sim-llm-sdram` runs
+4 ns, and the engine's simulation runs the board's case. If the board's
+round trip falls outside that, the SDRAM clock's phase (the PLL's CLKOUTP)
+is the next knob.
+
+From 84.5 MHz to 112.4 on the main build, the cuts that mattered most:
+
+- Every multiplier's own registers on: the four shared 18x18s (two had been
+  inferred, with no registers), the PP's two, the embedding's and softmax's
+  9x9s, and user 0's B input. Each product's users read the output register
+  in the cycle they had read their own copy, which took 356 flip-flops out
+  of the fabric too.
+- The reset last. The reset register drove 497 pins and, through one
+  inverter, the enables of 1,157 flip-flops (5.5 ns of wire in one
+  placement): every register loaded in the `else` of an `if (reset)` had
+  !reset in its enable. In each block the logic now comes first and the reset
+  last, so only what it names (state, valid flags, counters) is reset.
+- The SDRAM controller: a 5-bit wait counter whose clear is a register and
+  whose waits end on registered flags (checked against the compares in
+  simulation), the state one-hot, and the command's address and bank loaded
+  every cycle from the state alone.
+- Case tables behind plain registers. yosys makes a case statement on a
+  register into a ROM and moves the register to its output, so the logic in
+  front of the register lands in front of the table: softmax's share, HJ's
+  reciprocal and the cache's base address now have a plain register (or a
+  load at the transition that needs them) in front.
+- The SDRAM's words registered at the engine's edge; each stream's matrix
+  parameters and the datapath's kind loaded with its request; the shared
+  multipliers' turn one-hot and two cycles late; the rotation's rounding
+  folded into its stored products; the query's and SiLU's rounding a
+  register after the product; the PP's clips saturating on flags worked
+  out before the rounding; the cache writer's next address ready long
+  before its turn.
+
+From 53.6 MHz to 84.5, earlier, the cuts that mattered most:
+
+- The shared multipliers take their operands into registers. Their slowest
+  user (a block RAM's output through a 7-way mux) had set the arrival for all.
+- The datapath's weights, inputs and products live in the 64 multipliers' own
+  A, B and output registers. That also took 1,400 flip-flops out of the
+  fabric: at 14,091 LUT4 and 9,296 flip-flops none of three seeds placed, at
+  7,896 all three did.
+- The sequencer's state is one-hot (yosys had kept it binary), and each
+  state's stream request (mode, address, length) is worked out into registers
+  a cycle after the state is entered; the stream's mode is one-hot as well.
+- The SDRAM controller's `wr_next` is a register, predicted a cycle ahead,
+  so the next read address the engine and the loader take from it is a LUT
+  deep.
+- Header words are written a cycle after they arrive, and the score, divider,
+  norm, output-pass and Hadamard stages got a register each where a shift, a
+  carry chain and a mux had shared one cycle.
+
+---
+
 ## Board fit
 
 `oss_build/build_board.sh` synthesizes, places and routes one configuration
-for the GW2AR-18 and prints nextpnr's utilisation and Fmax. It has two ready:
+for the GW2AR-18 and prints nextpnr's utilisation, nextpnr's Fmax and the
+Fmax of every path (`oss_build/sta.py`, below). It has two ready:
 
 - **Default board**: 2 cores x 1 warp x 4 lanes; the tensor core with the int8
   kinds only (`TC_KINDS` s8 + u8, the ones `graph_compiler --tc` uses), TMA,
@@ -712,20 +964,36 @@ for the GW2AR-18 and prints nextpnr's utilisation and Fmax. It has two ready:
 
 Any other configuration is a list of `chparam` settings for `top`, e.g.
 `bash oss_build/build_board.sh big -set THREADS_PER_BLOCK 9 -set BLOCK_DIM 9`.
+The decode engine has a build of its own, `oss_build/build_llm.sh`, with its
+numbers [in its section](#a-decode-engine-with-no-host).
 
 | yosys 0.71, nextpnr-himbaechel 0.11, placed and routed | default | streaming | available |
 |---|---|---|---|
-| LUT4 | 15,458 (74%) | 14,234 (68%) | 20,736 |
-| ALU | 2,418 (15%) | 2,200 (14%) | 15,552 |
-| DFF | 6,118 (39%) | 7,349 (47%) | 15,552 |
+| LUT4 | 15,483 (74%) | 14,151 (68%) | 20,736 |
+| ALU | 2,420 (15%) | 2,204 (14%) | 15,552 |
+| DFF | 6,125 (39%) | 7,356 (47%) | 15,552 |
 | BSRAM | 13 (28%) | 16 (34%) | 46 |
 | RAM16SDP4 | 112 (17%) | 336 (51%) | 648 |
 | MULT18X18 / MULT9X9 | 8 / 28 | 4 / 52 | 48 / 96 |
-| sys_clk Fmax, 54 MHz needed | 108.75 MHz | 113.68 MHz | |
+| sys_clk Fmax as nextpnr reports it | 113.15 MHz | 101.93 MHz | 54 MHz needed |
+| every path, slow / typical corner (`oss_build/sta.py`) | 53.0 / 56.0 MHz | 52.9 / 57.0 MHz | |
+| the same if a multiplier takes 4 ns (an assumption) | 48.9 / 51.2 MHz | 52.9 / 57.0 MHz | |
 
-Both make timing inside the chip with room to spare. nextpnr does not check
-the paths to the SDRAM's own pins. Reads are the tight ones: the clock's way
-out, the SDRAM's access time and the data's way back share half a cycle, 9 ns.
+**Neither has room to spare at 54 MHz.** nextpnr's figure leaves most paths
+out: its timer does not follow paths through 1-3 input LUTs, out of block RAM
+or through a multiplier, though its own SDF file has their delays (on a chain
+of LUTs and wide multiplexers between two flops it reports "no interior timing
+paths found"). `oss_build/sta.py` walks the routed netlist with those same
+delays, takes what the SDF leaves out from apycula's chip database, and counts
+every path. Both boards are then at the edge of 54 MHz: about 2% short at the
+slow corner, 4-5% over at the typical one. Neither tool has Gowin's timing for
+the multipliers; the table shows what one guess does. The streaming board's
+slowest path does not depend on it: it is the cores' fetch loop (instruction
+RAM out, 2.26 ns, decode, schedule, next address, back into the RAM).
+
+Not checked by either: the paths to the SDRAM's own pins. Reads are the tight
+ones: the clock's way out, the SDRAM's access time and the data's way back
+share half a cycle, 9 ns.
 
 Everything on (2 x 9 lanes, all MMA kinds, L1s, SDRAM, link, streaming) needs
 37,973 LUT4, 1.8x the chip. Each module on its own (yosys 0.71, no wide-LUT muxes):

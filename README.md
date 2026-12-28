@@ -147,8 +147,10 @@ A B200 has ~148 SMs and 192 GB of HBM3e. None of that scale fits on a $30 FPGA. 
 
 - **The compiler uses the tensor core.** `graph_compiler --tc` lowers every Linear to TMA + MMA + TLDQ: the trained MLP runs 34x faster, bit-identical.
 - **Weight streaming.** Not from Blackwell. Weights go straight from the SDRAM into 32 multipliers, and up to four users share every read. The trained MLP classifies four digits in 1,772 cycles, where one tensor core takes 25,648. `graph_compiler --stream`; [how it works](docs/blackwell.md#weight-streaming).
+- **A language model.** stories15M, a 15-million-weight Llama, writes children's stories on the simulated chip. Every matrix product runs on the RTL, attention's included; a host program does the element-by-element rest. `make sim-llm`; [what runs where](docs/blackwell.md#a-language-model-on-the-simulated-chip).
+- **A decode engine with no host.** `src/llm/llm_engine.sv` runs all of stories15M for 8 users at once by itself, in all-integer arithmetic (84% of its words are the original's likeliest): embedding, 6 layers with a 4-bit key/value cache, word scores, next word. A whole 255-position story matches its model bit for bit. It keeps the SDRAM 96% busy, since every weight read feeds all 8 users: 517 tokens/s at 108 MHz, where the 32-pin SDRAM allows 539. On the board it places and routes, and every path closes at 112.4 MHz at the slow corner (121.5 and 112.2 with two other nextpnr seeds), with no path through a multiply; the PLL runs it at 108 MHz, and it samples the SDRAM's read word a cycle late, which in simulation reads right for a 2-8 ns round trip through the pins. It has not run on hardware, and nothing times the SDRAM's pins. `make sim-llm-engine`; [how](docs/blackwell.md#a-decode-engine-with-no-host).
 
-All of it is simulated and self-checking (`make regress`). It does not all fit on the chip at once, so `oss_build/build_board.sh` builds one of two subsets: the tensor core, TMA, shared memory and clusters on 2 cores x 4 lanes, or global memory and weight streaming on 2 cores x 2 lanes. Both place, route and make timing: 74% and 68% of the LUTs, 108 and 113 MHz where the design needs 54 ([board fit](docs/blackwell.md#board-fit)). None of it has run on hardware yet.
+All of it is simulated and self-checking (`make regress`). It does not all fit on the chip at once, so `oss_build/build_board.sh` builds one of two subsets: the tensor core, TMA, shared memory and clusters on 2 cores x 4 lanes, or global memory and weight streaming on 2 cores x 2 lanes. Both place and route, at 74% and 68% of the LUTs, and are at the edge of the 54 MHz they need once every path is counted: 53 MHz at the slow corner, 56-57 at the typical one ([board fit](docs/blackwell.md#board-fit)). None of it has run on hardware yet.
 
 ## Instruction set
 
@@ -236,7 +238,7 @@ make sim-raycast        # two raycaster frames, every column against the referen
 
 Each one is the smallest proof that one piece of the machine works: divergence, warp ids, the MAC path, the compiler.
 
-The Blackwell features each have their own target too (`sim-grid`, `sim-smem`, `sim-mma-all`, `sim-tma`, `sim-sdram`, `sim-global`, `sim-cluster`, `sim-cpi`, `sim-drain`, `sim-host`, `sim-link`, `sim-l1`, `sim-wide`, `sim-stream`, `sim-users`; see [docs/blackwell.md](docs/blackwell.md)). Two targets run everything:
+The Blackwell features each have their own target too (`sim-grid`, `sim-smem`, `sim-mma-all`, `sim-tma`, `sim-sdram`, `sim-global`, `sim-cluster`, `sim-cpi`, `sim-drain`, `sim-host`, `sim-link`, `sim-l1`, `sim-wide`, `sim-stream`, `sim-users`; see [docs/blackwell.md](docs/blackwell.md)). `make sim-llm` has the chip write a story; it needs Verilator, numpy and a 56 MB download, so it is not part of the regression. Two targets run everything else:
 
 ```bash
 make regress        # every fast self-checking testbench, a few minutes
@@ -253,7 +255,7 @@ make build-oss        # oss_build/tiny_gpu_oss.fs
 make flash-oss        # SRAM. Gone on power cycle.
 ```
 
-The largest configuration used for inference is 2 cores × 1 warp × 9 lanes, 18 ALU lanes, about 78% of the LUTs, timing closed around 140 MHz.
+The largest configuration used for inference is 2 cores × 1 warp × 9 lanes, 18 ALU lanes, about 78% of the LUTs, timing closed around 140 MHz by nextpnr's report, which leaves most paths out (`oss_build/sta.py`): the real limit is lower.
 
 ```bash
 make build-oss-max    # oss_build/tiny_gpu_max18.fs
@@ -289,7 +291,7 @@ Vendor place-and-route for the smaller configuration, from `impl/pnr/tiny_gpu.rp
 | DSP | 4× MULT9X9 + 5× MULTADDALU18X18 | | |
 | I/O | 9 | 66 | 14% |
 
-The design is clocked at 81 MHz, the 27 MHz crystal multiplied by 3. The 18-lane configuration closes timing around 140 MHz and uses about 78% of the LUTs.
+The design is clocked at 81 MHz, the 27 MHz crystal multiplied by 3. The 18-lane configuration closes timing around 140 MHz by nextpnr's report, which leaves most paths out (`oss_build/sta.py`), and uses about 78% of the LUTs.
 
 ## Repository
 

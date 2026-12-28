@@ -22,6 +22,10 @@
 # yosys 0.71 for everything before LUT mapping and the system yosys for ABC
 # (the YoWASP ABC crashes in some sandboxes), which takes a few more LUTs.
 # NEXTPNR defaults to nextpnr-himbaechel (PyPI: yowasp-nextpnr-himbaechel-gowin).
+#
+# Timing: nextpnr's "Max frequency" leaves out most paths of this design (see
+# oss_build/sta.py), so the script also writes nextpnr's delays to an SDF file
+# and runs sta.py on it, which counts every path. Read that line, not nextpnr's.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 if [ -n "${OSS_CAD_SUITE:-}" ]; then source "$OSS_CAD_SUITE/environment"; fi
@@ -99,12 +103,17 @@ echo "=== nextpnr: $name"
 set +e
 $NEXTPNR --json "$out/$name.json" --write "$out/${name}_pnr.json" \
     --device "GW2AR-LV18QN88C8/I7" --vopt family=GW2A-18C --vopt cst="$cst" \
-    --freq "$FREQ" > "$out/$name.pnr.log" 2>&1
+    --freq "$FREQ" --sdf "$out/$name.sdf" > "$out/$name.pnr.log" 2>&1
 rc=$?
 set -e
 grep -E "ERROR|LUT4:|DFF:|ALU:|BSRAM:|MULT18X18:|MULT9X9:|RAM16SDP4:|Max frequency for clock" \
     "$out/$name.pnr.log" | tail -12 || true
 if [ $rc -ne 0 ]; then echo "nextpnr failed (rc=$rc), see $out/$name.pnr.log"; exit $rc; fi
+for corner in slow typ; do
+    python3 oss_build/sta.py --corner $corner "$out/${name}_pnr.json" "$out/$name.sdf" > "$out/$name.sta_$corner.txt" || true
+    printf "every path, %s corner: " $corner; head -1 "$out/$name.sta_$corner.txt"
+done
+echo "(nextpnr's Max frequency above leaves paths out; the slowest path is in $out/$name.sta_slow.txt)"
 if [ -n "${PACK:-}" ]; then
     gowin_pack -d GW2A-18C -o "oss_build/$name.fs" "$out/${name}_pnr.json"
     echo "PACKED oss_build/$name.fs"
