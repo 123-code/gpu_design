@@ -6,14 +6,16 @@
 //
 // 27 MHz crystal -> rPLL -> CLK_HZ: 108 MHz by default (27 x 4 / 1; VCO 864 MHz), where the SDRAM's
 // bandwidth is the engine's only limit. Every path of oss_build/build_llm.sh's routed design closes at
-// 113.8 MHz at the slow corner (oss_build/sta.py; with nextpnr seeds 5 and 13, 108.5 and 108.5). Every
+// 112.4 MHz at the slow corner (oss_build/sta.py; with nextpnr seeds 5 and 13, 121.5 and 112.2). Every
 // multiplier has its own input and output registers on, so no path goes through a multiply: the
 // result is the same with the multiply taken as 6 ns as at 4, and what is assumed is the registers'
 // setup and clock-to-output (0.5 ns) and that the multiply fits between them, which neither tool
 // checks. The engine and its SDRAM controller run on it; the SDRAM gets the inverted clock, as in
-// src/top.sv. The SDRAM's pins are not timed by any tool here: at 108 MHz a read has half a cycle,
-// 4.6 ns, for the clock's way out, the SDRAM's access and the data's way back (llm_sdram's CAP
-// samples it a cycle later, at a cycle more a run).
+// src/top.sv. The SDRAM's pins are not timed by any tool here. A read word is sampled a cycle later
+// than an ideal bus would allow (CAP 1, a cycle more a run): with half a cycle, 4.6 ns, an access
+// time of 5 ns or more rules CAP 0 out. With a CAS-latency-3 SDRAM's typical 5.4 ns access and 2.7 ns
+// hold (this chip's are not at hand), CAP 1 reads every word right in simulation for a round trip
+// through the pins of 2.0 to 8.0 ns (make sim-llm-sdram runs 4).
 //
 // UART (115200 8N1 unless BAUD says otherwise), the PC talks first:
 //   'W' a0 a1 a2 then 256 bytes   write 64 words at word address a (each
@@ -29,6 +31,7 @@ module llm_top #(
     parameter FBDIV  = 3,                // 27 MHz x (FBDIV + 1) / (IDIV + 1)
     parameter IDIV   = 0,
     parameter ODIV   = 8,                // VCO = CLKOUT x ODIV (500..1250 MHz)
+    parameter CAP    = 1,                // the SDRAM's read word sampled a cycle later than an ideal bus would
     parameter SDRAM_INIT = CLK_HZ / 5000,    // 200 us
     parameter T_REFI = CLK_HZ / 72000        // a refresh every 13.9 us (the SDRAM wants < 15.6)
 ) (
@@ -81,7 +84,7 @@ module llm_top #(
     reg         l_wr_go;
     reg  [20:0] l_wr_addr;
     wire        running;
-    llm_sdram #(.INIT_CYCLES(SDRAM_INIT), .T_REFI(T_REFI)) u_sdram (
+    llm_sdram #(.CAP(CAP), .INIT_CYCLES(SDRAM_INIT), .T_REFI(T_REFI)) u_sdram (
         .clk(sys_clk), .reset(reset), .init_done(sd_init), .busy(sd_busy),
         .rd_go(e_rd_go), .rd_addr(e_rd_addr), .rd_len(e_rd_len), .rd_valid(rd_valid), .rd_data(rd_data),
         .wr_go(running ? e_wr_go : l_wr_go), .wr_addr(running ? e_wr_addr : l_wr_addr),
