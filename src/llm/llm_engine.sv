@@ -1606,7 +1606,12 @@ module llm_engine (
     reg [23:0] tot [0:H-1];
     // scores, as the keys pass gives them: sc = raw * m >> (EK - e); EK in 5..9 (llm_int), so the
     // shift is -6..13, and |sc| < 2^27
-    wire signed [17:0] au_raw = acc[0][17:0];                       // |q.k| <= 48 * 127 * 8
+    // a0: the row's sum, copied in the cycle it holds (the next row's first word lands a cycle on);
+    // res_h, res_t and res_ks are held until the next row ends, 6 or more cycles on
+    reg               a0_v;
+    reg signed [17:0] a0_raw;
+    always @(posedge clk) begin a0_v <= res_v && dp_kind == K_SC && !reset; a0_raw <= acc[0][17:0]; end
+    wire signed [17:0] au_raw = a0_raw;                       // |q.k| <= 48 * 127 * 8
     wire [3:0] au_m4 = res_ks[7:4];      // m = 16 + m4: raw * m as shifts and adds, no DSP
     wire signed [23:0] au_raw_m = (au_raw <<< 4) + (au_m4[0] ? au_raw : 18'sd0) + (au_m4[1] ? (au_raw <<< 1) : 19'sd0)
                                 + (au_m4[2] ? (au_raw <<< 2) : 20'sd0) + (au_m4[3] ? (au_raw <<< 3) : 21'sd0);
@@ -1638,7 +1643,7 @@ module llm_engine (
     reg [215:0] au_wd;
     always @(posedge clk) begin
         au_we <= 1'b0;
-        a1_v <= res_v && dp_kind == K_SC && !reset; a1s_v <= a1_v && !reset; a2_v <= a1s_v && !reset;
+        a1_v <= a0_v && !reset; a1s_v <= a1_v && !reset; a2_v <= a1s_v && !reset;
         a1_h <= res_h; a1_t <= res_t; a1_rawm <= au_raw_m; a1_ksh <= au_ksh;
         a1_pos <= (au_ksh > 0); a1_shr <= au_ksh[3:0] - 4'd1; a1_shl <= -au_ksh[2:0];
         a1s_h <= a1_h; a1s_t <= a1_t; a1s_pos <= a1_pos; a1s_max <= a1_max;  // a head's last update was 36+ cycles ago
@@ -1660,7 +1665,7 @@ module llm_engine (
     reg        a3_v, a3_up;
     reg [2:0]  a3_h;
     reg signed [27:0] a3_sc;
-    wire au_busy = a1_v || a1s_v || a2_v || a3_v || au_we;
+    wire au_busy = a0_v || a1_v || a1s_v || a2_v || a3_v || au_we;
     // SCB's write port: the scores, or VACC in the values' pass
     always @(*) begin
         if (dp_kind == K_OUT) begin scb_we = d4_v; scb_waddr = {2'b0, d4_j}; scb_wdata = {24'd0, vacc_new}; end
@@ -1971,11 +1976,19 @@ module llm_engine (
     reg [1:0]  kw_part;                  // 0 scales and keys, 1 values
     reg [5:0]  kw_i;                     // word being written
     reg        kw_wait;
-    wire [20:0] kv_base_u = kv_base({kw_u, layer});
-    wire [20:0] kv_base_n = kv_base({kw_u + 3'd1, layer});      // the next user's
-    reg  [20:0] kw_wa;                   // this part's write address: loaded at the start and at each part's end
-    reg  [20:0] kw_voff;                 // KV_V_OFF + pos36 (pos changes long before KW runs)
-    always @(posedge clk) kw_voff <= KV_V_OFF + {2'd0, pos36};
+    // each part's write address, ready long before its turn (a part is 36 or more words; kw_u and
+    // kw_part change at a part's end, layer and pos long before KW runs): the cache table's rows
+    // for this user, the next and user 0 registered, then the next part's address and the first's
+    reg  [20:0] kvb_u, kvb_n, kvb_0;
+    reg  [20:0] kw_voff;                 // KV_V_OFF + pos36
+    reg  [20:0] kw_nxt, kw_a0;           // the next part's address, and user 0's keys'
+    reg  [20:0] kw_wa;                   // this part's
+    always @(posedge clk) begin
+        kvb_u <= kv_base({kw_u, layer}); kvb_n <= kv_base({kw_u + 3'd1, layer}); kvb_0 <= kv_base({3'd0, layer});
+        kw_voff <= KV_V_OFF + {2'd0, pos36};
+        kw_nxt <= (kw_part == 2'd0) ? kvb_u + kw_voff : kvb_n + {2'd0, pos39};
+        kw_a0 <= kvb_0 + {2'd0, pos39};
+    end
     assign wr_data = kvw_q;
     assign wr_be = 4'b1111;
     // the KVW word of a part's word n
@@ -2003,7 +2016,7 @@ module llm_engine (
         begin
             if (kw_go) begin
                 kw_busy <= 1'b1; kw_u <= 0; kw_part <= 0; kw_i <= 0; kw_wait <= 1'b0;
-                kw_wa <= kv_base({3'd0, layer}) + {2'd0, pos39};
+                kw_wa <= kw_a0;
             end
             else if (kw_busy) begin
                 if (wr_next) kw_i <= kw_i + 6'd1;
@@ -2015,9 +2028,9 @@ module llm_engine (
                 end else if (kw_wait && !wr_go && !sd_busy_r) begin
                     kw_wait <= 1'b0; kw_i <= 0;
                     if (kw_part == 2'd1) begin
-                        kw_part <= 0; kw_wa <= kv_base_n + {2'd0, pos39};        // the next user's keys
+                        kw_part <= 0; kw_wa <= kw_nxt;                            // the next user's keys
                         if (kw_u == U - 1) kw_busy <= 1'b0; else kw_u <= kw_u + 3'd1;
-                    end else begin kw_part <= kw_part + 2'd1; kw_wa <= kv_base_u + kw_voff; end   // its values
+                    end else begin kw_part <= kw_part + 2'd1; kw_wa <= kw_nxt; end              // its values
                 end
             end
         end
