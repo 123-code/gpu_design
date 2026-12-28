@@ -886,7 +886,7 @@ module llm_engine (
     reg        q3_first;
     // per user, in LUT RAM: k/q: the even channel of a rotary pair, the group's first rotated
     // pair; w13: the gate of this output; v: the largest magnitude in the head, per buffer
-    (* no_rw_check, ram_style = "block" *) reg [47:0] pecs [0:U-1];   // the even channel's {e s, e c}
+    (* no_rw_check, ram_style = "block" *) reg [47:0] pecs [0:U-1];   // the even channel's {e s, e c}, plus 512 each
     reg [47:0] pecs_q;
     reg [31:0] gb [0:U-1];
     reg signed [9:0]  g13 [0:U-1];
@@ -941,8 +941,9 @@ module llm_engine (
     always @(posedge clk) begin rot_m0 <= pp_ch[0] ? rot_s : rot_c; rot_m1 <= pp_ch[0] ? rot_c : rot_s; end
     always @(posedge clk) pecs_q <= pecs[q3_u];                   // for Q4
     wire [47:0] pecs_rd = pecs_q;
-    wire signed [24:0] rot_re = (($signed(pecs_rd[23:0]) - q3_rot_0) >>> 9) + 25'sd1;
-    wire signed [24:0] rot_im = (($signed(pecs_rd[47:24]) + q3_rot_1) >>> 9) + 25'sd1;
+    // (x >>> 9) + 1 = (x + 512) >>> 9: PECS holds the even channel's products plus 512 (|e c|, |e s| <= 2^22)
+    wire signed [24:0] rot_re = ($signed(pecs_rd[23:0]) - q3_rot_0) >>> 9;
+    wire signed [24:0] rot_im = ($signed(pecs_rd[47:24]) + q3_rot_1) >>> 9;
     wire signed [15:0] rot_e = rot_re[16:1], rot_o = rot_im[16:1];
     // w13: silu(g) * w >> 14, clipped to 8 bits
     wire signed [18:0] silu_r = ((q3_silu_prod >>> 13) + 19'sd1) >>> 1;
@@ -1062,7 +1063,7 @@ module llm_engine (
         q5_hj_kind <= pp_blk; q5_hj_head <= pp_h;
         if (q4_v) begin
             if (pp_rot) begin                                // QKV's k and q rows: the rotation
-                if (!pp_ch[0]) pecs[q4_u] <= {q3_rot_1, q3_rot_0};
+                if (!pp_ch[0]) pecs[q4_u] <= {q3_rot_1 + 24'sd512, q3_rot_0 + 24'sd512};
                 else if (!pp_ch[1]) gb[q4_u] <= {rot_o, rot_e};
                 else q5_tb <= 1'b1;                          // the group of 4 is complete: its H4 at Q5, into TB
             end

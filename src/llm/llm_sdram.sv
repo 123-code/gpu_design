@@ -78,6 +78,7 @@ module llm_sdram #(
     assign sdram_dq  = dq_oe ? dq_out : 32'bz;
 
     localparam S_INIT = 3'd0, S_IDLE = 3'd1, S_WAIT = 3'd2, S_RUN = 3'd3, S_DRAIN = 3'd4, S_REF = 3'd5;
+    (* fsm_encoding = "one-hot" *)       // (yosys keeps it binary otherwise)
     reg [2:0]  state;
     reg [4:0]  cnt;                      // cycles in this state (stops at 31: every wait below is 31 or less)
     reg        cnt_clr;                  // the state started a cycle ago: cnt reads 0 (cnt_v), and is 1 next
@@ -101,7 +102,7 @@ module llm_sdram #(
     always @(posedge clk) if (!reset && (ge_rp != (cnt_v >= T_RP) || ge_rfc != (cnt_v >= T_RFC) || ge_mrd != (cnt_v >= T_MRD)
                                          || ge_rcd1 != (cnt_v >= T_RCD - 1) || ge_rfc1 != (cnt_v >= T_RFC - 1)
                                          || ge_drain != (cnt_v >= (we_run ? T_WR + T_RP : CL + CAP + T_RP))))
-    begin $error("llm_sdram: a wait's flag differs from its compare"); check_errors = check_errors + 1; end
+    begin $error("llm_sdram: a wait's flag differs from its compare"); check_errors <= check_errors + 1; end
 `endif
     reg [15:0] init_cnt;                 // power-up's 200 us
     reg        init_wait;                // init_cnt has reached INIT_CYCLES
@@ -180,7 +181,7 @@ module llm_sdram #(
     assign wr_next = wr_next_r;
 `ifndef SYNTH
     always @(posedge clk) if (!reset && state != S_INIT && wr_next_r != (w_beat0 || (wactive && wmask[wbeat]))) begin
-        $error("llm_sdram: wr_next predicted wrong"); check_errors = check_errors + 1;
+        $error("llm_sdram: wr_next predicted wrong"); check_errors <= check_errors + 1;
     end
 `endif
     // the scheme needs S_WAIT to last 3 cycles or more (last, then bmask_pre, then the first beat)
