@@ -422,6 +422,9 @@ module llm_engine (
     always @(posedge clk) begin
         mw_nxt_crow <= (mw_rem > CHUNK) ? CHUNK : mw_rem[10:0];
         mw_nxt_mlen <= ((((mw_rem > CHUNK) ? CHUNK : mw_rem) + 13'd15) >> 2) & 9'h1fc;
+        // mw_mlen is read only while the multipliers come in (mw_in_m): outside, it follows the next
+        // chunk's, so it holds what the chunk's end gave it before (its enable one LUT, not the row's end)
+        if (!rd_go && !mw_in_m) mw_mlen <= mw_nxt_mlen;
         mt_crow0 <= (rqm_rows > CHUNK) ? CHUNK : rqm_rows[10:0];   // (the request's: held through its stream)
         mt_mlen0 <= (((rqm_rows > CHUNK) ? CHUNK : rqm_rows[10:0]) + 11'd15) >> 2 & 9'h1fc;
         mt_rem0 <= rqm_rows - 13'd1;
@@ -522,7 +525,7 @@ module llm_engine (
                         if (mw_crow == 1) begin
                             // the chunk is done: the next one's multipliers come first
                             mw_in_m <= 1'b1; mw_m <= 0;
-                            mw_crow <= mw_nxt_crow; mw_mlen <= mw_nxt_mlen;
+                            mw_crow <= mw_nxt_crow;
                         end else mw_crow <= mw_crow - 11'd1;
                     end else mw_w <= mw_w + 7'd1;
                 end
@@ -1378,7 +1381,9 @@ module llm_engine (
     reg [2:0]  nu_u;
     reg [5:0]  nu_w;
     reg [1:0]  nu_q;                     // quarter of the entry: lanes 2q, 2q+1
+    (* fsm_encoding = "one-hot" *)       // (yosys keeps it binary otherwise)
     reg [2:0]  nu_state;                 // 0 idle, 1 load, 4 scale, 2 table, 3 run
+    reg        nu_wl, nu_ul;             // nu_w == 35, nu_u == U - 1: registered (nu_w steps every 4th cycle)
     reg [43:0] nu_x;
     reg [5:0]  nu_e;
     reg [16:0] nu_r;
@@ -1437,15 +1442,16 @@ module llm_engine (
                     nu_q <= nu_q + 2'd1;
                     if (nu_q == 2'd3) res_nu_a <= res_nu_a + 9'd1;     // = nu_u * 36 + nu_w for the next word
                     if (nu_q == 2'd3) begin
-                        if (nu_w == 35) begin
+                        if (nu_wl) begin
                             nu_w <= 0;
-                            if (nu_u == U - 1) nu_state <= 3'd0;
+                            if (nu_ul) nu_state <= 3'd0;
                             else begin nu_u <= nu_u + 3'd1; nu_state <= 3'd1; end
                         end else nu_w <= nu_w + 6'd1;
                     end
                 end
                 default: nu_state <= 3'd0;
             endcase
+            nu_wl <= (nu_w == 6'd35); nu_ul <= (nu_u == U - 1);
             // n1 (RES and the gains were read last cycle) -> n1b: the lanes' operands
             n1b_v <= n1_v; n1b_u <= n1_u; n1b_w <= n1_w; n1b_q <= n1_q; n1b_e <= nu_e;
             n1b_r <= (n1_w == 0 && n1_q == 0) ? rsqrt_q : nu_r;
@@ -1965,6 +1971,10 @@ module llm_engine (
     reg [5:0]  kw_i;                     // word being written
     reg        kw_wait;
     wire [20:0] kv_base_u = kv_base({kw_u, layer});
+    wire [20:0] kv_base_n = kv_base({kw_u + 3'd1, layer});      // the next user's
+    reg  [20:0] kw_wa;                   // this part's write address: loaded at the start and at each part's end
+    reg  [20:0] kw_voff;                 // KV_V_OFF + pos36 (pos changes long before KW runs)
+    always @(posedge clk) kw_voff <= KV_V_OFF + {2'd0, pos36};
     assign wr_data = kvw_q;
     assign wr_be = 4'b1111;
     // the KVW word of a part's word n
@@ -1990,20 +2000,23 @@ module llm_engine (
     always @(posedge clk) begin
         wr_go <= 1'b0;
         begin
-            if (kw_go) begin kw_busy <= 1'b1; kw_u <= 0; kw_part <= 0; kw_i <= 0; kw_wait <= 1'b0; end
+            if (kw_go) begin
+                kw_busy <= 1'b1; kw_u <= 0; kw_part <= 0; kw_i <= 0; kw_wait <= 1'b0;
+                kw_wa <= kv_base({3'd0, layer}) + {2'd0, pos39};
+            end
             else if (kw_busy) begin
                 if (wr_next) kw_i <= kw_i + 6'd1;
                 if (!kw_wait && !sd_busy_r && !rd_go) begin
                     // kvw_q already holds word 0 of this part (its address has been kw_i = 0 since)
                     wr_go <= 1'b1; kw_wait <= 1'b1; kw_i <= 0;
-                    wr_addr <= kv_base_u + (kw_part == 2'd0 ? {2'd0, pos39} : KV_V_OFF + {2'd0, pos36});
+                    wr_addr <= kw_wa;
                     wr_len  <= (kw_part == 2'd0) ? KV_KROW_W : 19'd36;
                 end else if (kw_wait && !wr_go && !sd_busy_r) begin
                     kw_wait <= 1'b0; kw_i <= 0;
                     if (kw_part == 2'd1) begin
-                        kw_part <= 0;
+                        kw_part <= 0; kw_wa <= kv_base_n + {2'd0, pos39};        // the next user's keys
                         if (kw_u == U - 1) kw_busy <= 1'b0; else kw_u <= kw_u + 3'd1;
-                    end else kw_part <= kw_part + 2'd1;
+                    end else begin kw_part <= kw_part + 2'd1; kw_wa <= kv_base_u + kw_voff; end   // its values
                 end
             end
         end
