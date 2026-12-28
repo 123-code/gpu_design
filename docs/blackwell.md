@@ -878,8 +878,8 @@ the bitstream (gowin_pack takes it). Nothing here has run on hardware.
 At 108 MHz the engine makes 517 tokens a second for its 8 users: the
 simulation's cycles at the board's clock, where the SDRAM's bandwidth (539)
 is the only limit. Every path closes at the slow corner on all three
-placements tried, with 0.36 ns to spare on `build_llm.sh`'s own and the least
-of the three. No path goes through a multiply: every multiplier has its own
+placements tried: with 0.36 ns to spare on `build_llm.sh`'s own, and 0.35 on
+the closest of the other two. No path goes through a multiply: every multiplier has its own
 input and output registers on, so a slower multiply would not change these.
 What is still assumed is those registers' setup and clock-to-output (0.5 ns),
 and that the multiply fits between them; neither tool has Gowin's timing for
