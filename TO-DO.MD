@@ -140,20 +140,19 @@ the simulated chip (`make sim-llm`). Next:
 3. **The decode engine on a board.** `src/llm/llm_engine.sv` runs stories15M
    for 8 users with no host, bit for bit against `software/llm_int.py`
    (`make sim-llm-engine`), and `PACK=1 bash oss_build/build_llm.sh` makes its
-   bitstream, at 81 MHz. Every path closes at 84.5 MHz at the slow corner if a
-   multiplier without registers takes the 4 ns `oss_build/sta.py` assumes; at
-   6 ns it would be 72.9, and 67.5 MHz (`llm_top` FBDIV 4, IDIV 1) the setting
-   (docs/blackwell.md "A decode engine with no host"). Not done: a host script
-   for `llm_top`'s UART protocol (load the image with 'W', start with 'S',
-   print the 'T' words; `software/llm_engine.py` already builds the image,
-   which takes about 7 minutes at 115200 baud), and a run. Then 108 MHz, where
-   the SDRAM is the only limit (518 tokens/s against 388 at 81): the slowest
-   paths are the stream request's length and address, the norm's multiply and
-   the softmax weights. The four shared multipliers have no registers of their
-   own, so their timing, which nobody has, is in every path through them:
-   their own input and output registers would take it out, at a cycle more for
-   each unit that uses them. The SDRAM's pins (item 2) matter more at 81-108
-   MHz than at 54.
+   bitstream, at 108 MHz, where the SDRAM is the only limit (517 tokens/s).
+   Every path closes at 113.8 MHz at the slow corner (108.5 with nextpnr seeds
+   5 and 13), and no path goes through a multiply (docs/blackwell.md "A decode
+   engine with no host"). Not done: a host script for `llm_top`'s UART
+   protocol (load the image with 'W', start with 'S', print the 'T' words;
+   `software/llm_engine.py` already builds the image, which takes about 7
+   minutes at 115200 baud), and a run. The SDRAM's pins (item 2) matter more at
+   108 MHz than at 54: a read has half a cycle, 4.6 ns, for the clock out, the
+   access and the data back. If the board reads wrong words where the
+   simulation is right, try `llm_sdram`'s CAP = 1 (the word sampled a cycle
+   later, at a cycle more a run) before the PLL phase of item 2. The engine's
+   placements are close: two of the three seeds tried closed with 0.04 ns to
+   spare, so a change anywhere can move a path over.
 4. **Bigger tensor-core kernels.** --tc code is larger than FMAC code, which
    put deep models past the 256-word ROM (fuzz rejected ~1 in 4); since Dec 2026
    they run as segments (above). Folding the peeled first MMA into the loop
@@ -190,6 +189,18 @@ Gotchas from this round:
   one-pass flow happened to optimize them away. Compare and subtract instead.
 - yosys 0.72 dies in `fsm_extract` on this design (an internal assertion).
   0.71 is fine.
+- An `if (reset) ... else` around a block puts !reset in the enable of every
+  register the `else` loads: on the decode engine one inverter fed 1,157
+  enables. Run the logic first and put the reset last, naming only what must
+  be reset.
+- yosys makes a case statement on a register into a ROM and moves the register
+  to the ROM's output, so whatever fed the register now feeds the table. Put a
+  plain register (a copy) in front of the table.
+- yosys keeps a big FSM binary when it guesses one-hot would not help; a
+  `(* fsm_encoding = "one-hot" *)` on the state register overrides it.
+  `(* keep *)` on a reg does not stop two identical flops being merged.
+- A `$error` prints and the simulation goes on: a testbench passes unless it
+  counts them (`llm_sdram` counts its own checks; its testbenches fail on any).
 - nextpnr's Fmax leaves out paths through 1-3 input LUTs, block RAM outputs
   and multipliers: on the decode engine it said 121.8 MHz where every path
   closed at 70.9. Time with `oss_build/sta.py`.
