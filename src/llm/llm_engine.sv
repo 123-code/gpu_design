@@ -791,23 +791,31 @@ module llm_engine (
     wire eu_on = eu_busy || e1b_v || e2_v || e2b_v || e3s_v || e3b_v || e4_v;
     // whose turn it is: registered, a cycle late. Every unit's first product comes two or
     // more cycles after it starts and its last before it ends, and the next unit's long after.
-    reg mph_eu, mph_nu, mph_sm, mph_ao;
-    always @(posedge clk) begin mph_eu <= eu_on; mph_nu <= nu_busy; mph_sm <= sm_busy; mph_ao <= ao_busy; end
+    // (the order of the old priority chain: EU, NU, softmax, the output pass, then the PP by its
+    // mode, which is set at its stream's issue, long before its rows), one-hot, so that S0's and
+    // S1's operands are an AND-OR of the users' registers
+    reg mph_eu, mph_nu, mph_sm, mph_ao, mph_res, mph_w13, mph_qkv;
+    always @(posedge clk) begin
+        mph_eu  <= eu_on;
+        mph_nu  <= !eu_on && nu_busy;
+        mph_sm  <= !eu_on && !nu_busy && sm_busy;
+        mph_ao  <= !eu_on && !nu_busy && !sm_busy && ao_busy;
+        mph_res <= !eu_on && !nu_busy && !sm_busy && !ao_busy && pp_mode == P_RES;
+        mph_w13 <= !eu_on && !nu_busy && !sm_busy && !ao_busy && pp_mode == P_W13;
+        mph_qkv <= !eu_on && !nu_busy && !sm_busy && !ao_busy && pp_mode != P_RES && pp_mode != P_W13;
+    end
+    function automatic [17:0] on18(input s, input [17:0] x); on18 = s ? x : 18'd0; endfunction
     always @(*) begin
         // S0
-        if (mph_eu) begin m0_a = e4_x; m0_b = e4_x; end
-        else if (mph_nu) begin m0_a = n1b_x0; m0_b = $signed({2'b0, n1b_g0}); end
-        else if (mph_sm) begin m0_a = $signed({1'b0, m2_diff[0]}); m0_b = $signed({2'b0, m2_kap[0]}); end
-        else if (mph_ao) begin m0_a = o1b_v18; m0_b = $signed({8'b0, o1b_ro[9:0]}); end
-        else if (pp_mode == P_RES) begin m0_a = q3_x; m0_b = q3_x; end
-        else if (pp_mode == P_W13) begin m0_a = q2c_silu; m0_b = q2_y16; end
-        else begin m0_a = q2_y13; m0_b = rot_m0; end
+        m0_a = on18(mph_eu, e4_x) | on18(mph_nu, n1b_x0) | on18(mph_sm, {1'b0, m2_diff[0]}) | on18(mph_ao, o1b_v18)
+             | on18(mph_res, q3_x) | on18(mph_w13, q2c_silu) | on18(mph_qkv, q2_y13);
+        m0_b = on18(mph_eu, e4_x) | on18(mph_nu, {2'b0, n1b_g0}) | on18(mph_sm, {2'b0, m2_kap[0]}) | on18(mph_ao, {8'b0, o1b_ro[9:0]})
+             | on18(mph_res, q3_x) | on18(mph_w13, q2_y16) | on18(mph_qkv, rot_m0);
         // S1
-        if (mph_eu) begin m1_a = e2_p; m1_b = e2_g; end
-        else if (mph_nu) begin m1_a = n1b_x1; m1_b = $signed({2'b0, n1b_g1}); end
-        else if (mph_sm) begin m1_a = $signed({1'b0, m2_diff[1]}); m1_b = $signed({2'b0, m2_kap[1]}); end
-        else if (mph_ao) begin m1_a = o1b_v18; m1_b = $signed({7'b0, o1b_ro[20:10]}); end
-        else begin m1_a = q2_y13; m1_b = rot_m1; end
+        m1_a = on18(mph_eu, e2_p) | on18(mph_nu, n1b_x1) | on18(mph_sm, {1'b0, m2_diff[1]}) | on18(mph_ao, o1b_v18)
+             | on18(mph_res | mph_w13 | mph_qkv, q2_y13);
+        m1_b = on18(mph_eu, e2_g) | on18(mph_nu, {2'b0, n1b_g1}) | on18(mph_sm, {2'b0, m2_kap[1]}) | on18(mph_ao, {7'b0, o1b_ro[20:10]})
+             | on18(mph_res | mph_w13 | mph_qkv, rot_m1);
         // S2
         if (mph_nu) begin m2_a = n3_t[0]; m2_b = $signed({1'b0, n3_r}); end
         else begin m2_a = s1r_a; m2_b = s1r_b; end
@@ -900,13 +908,20 @@ module llm_engine (
     always @(posedge clk) rot_q <= rot[pp_ch[5:1]];                // pp_ch is set at the row's start
     wire signed [11:0] rot_c = rot_q[11:0], rot_s = rot_q[23:12];
     // the row's place: block (qkv), channel within a head, head
-    wire [2:0]  rc_h   = (res_c >= 240) ? 3'd5 : (res_c >= 192) ? 3'd4 : (res_c >= 144) ? 3'd3
-                       : (res_c >= 96) ? 3'd2 : (res_c >= 48) ? 3'd1 : 3'd0;
-    wire [9:0]  rc_c48 = {rc_h, 5'd0} + {rc_h, 4'd0};
+    // the row's head and its channel in it: from pp_c, a copy of res_c taken at the row's start (R),
+    // pp_h at R+2 and pp_ch at R+3; their first reads: rot_q at R+4 (rot_m at R+5) for Q2c at R+6,
+    // pp_buf at Q2c
+    reg  [9:0]  pp_c, pp_c2;
+    wire [2:0]  rc_h   = (pp_c >= 240) ? 3'd5 : (pp_c >= 192) ? 3'd4 : (pp_c >= 144) ? 3'd3
+                       : (pp_c >= 96) ? 3'd2 : (pp_c >= 48) ? 3'd1 : 3'd0;
     reg  [2:0]  pp_h;                    // the row's head, channel within it, block (k, v, q)
     reg  [5:0]  pp_ch;
     reg  [1:0]  pp_blk;
     wire        pp_buf = pp_h[0];
+    always @(posedge clk) begin
+        pp_h <= rc_h; pp_c2 <= pp_c;
+        pp_ch <= pp_c2 - {pp_h, 5'd0} - {pp_h, 4'd0};
+    end
     reg        layer_w2;                 // P_RES: this is w2 (else wo)
     reg        hj_req;
     reg [1:0]  hj_req_kind;
@@ -974,7 +989,7 @@ module llm_engine (
             for (int i = 0; i < U; i = i + 1) pp_acc[i] <= acc[i][23:0];
             pp_m <= ms_q[8 * res_row[1:0] +: 8];
             pp_row <= res_row;
-            pp_h <= rc_h; pp_ch <= res_c - rc_c48; pp_blk <= res_blk;
+            pp_c <= res_c; pp_blk <= res_blk;
         end
         q1_v <= pp_run && !reset; q1b_v <= q1_v && !reset; q1c_v <= q1b_v && !reset; q2_v <= q1c_v && !reset; q2c_v <= q2_v && !reset;
         q3_v <= q2c_v && !reset; q4_v <= q3_v && !reset;
@@ -1615,12 +1630,14 @@ module llm_engine (
     reg        sm_go, sm_busy, sm_more;
     reg [8:0]  sm_t;
     reg [1:0]  sm_c;
-    reg        m1_v, m2_v, m2b_v, m3_v, m4_v, m4b_v, m5_v, m6_v;
+    reg        m1_v, m1b_v, m2_v, m2b_v, m3_v, m4_v, m4b_v, m5_v, m6_v;
     reg [7:0]  m2b_t;
     reg [1:0]  m2b_c;
     reg [7:0]  m2b_vs [0:1];
-    reg [7:0]  m1_t, m2_t, m3_t, m4_t, m4b_t, m5_t, m6_t;
-    reg [1:0]  m1_c, m2_c, m3_c, m4_c, m4b_c, m5_c, m6_c;
+    reg [7:0]  m1_t, m1b_t, m2_t, m3_t, m4_t, m4b_t, m5_t, m6_t;
+    reg [1:0]  m1_c, m1b_c, m2_c, m3_c, m4_c, m4b_c, m5_c, m6_c;
+    reg signed [27:0] m1b_max [0:1], m1b_sc [0:1];     // m1: the lane's score as read, and the largest
+    reg [7:0]  m1b_vs [0:1];
     reg [7:0]  m5_sh [0:1], m5_vs [0:1];
     reg        m7_v;
     reg [7:0]  m7_t;
@@ -1686,7 +1703,7 @@ module llm_engine (
         m7_r[i] = m7_wpos[i] ? ((m7_wt[i] + 13'd1) >> 1) : ((|m7_wl[i][20:8]) ? 13'd255 : m7_wl[i][12:0]);
         m7_w[i] = (|m7_r[i][12:8]) ? 8'd255 : m7_r[i][7:0];
     end
-    wire [28:0] m1_diff0 = m1_max[0] - m1_sc[0], m1_diff1 = m1_max[1] - m1_sc[1];
+    wire [28:0] m1_diff0 = m1b_max[0] - m1b_sc[0], m1_diff1 = m1b_max[1] - m1b_sc[1];
     reg  [12:0] m3_r [0:1];                                       // rshift(dp, skap): dp < 2^33
     reg  [23:0] m4_tot [0:1];
     wire [23:0] m4_tsum [0:1];
@@ -1708,12 +1725,15 @@ module llm_engine (
                 if (sm_c == 2) begin sm_c <= 0; sm_t <= sm_t + 9'd1; sm_more <= (sm_t[7:0] != pos); end
                 else sm_c <= sm_c + 2'd1;
             end
-            // m1: SCB[t] was read -> the distance to the largest, capped
-            m2_v <= m1_v; m2_t <= m1_t; m2_c <= m1_c;
+            // m1: SCB[t] was read -> m1b: the lane's score, the largest and the value scale, registered
+            m1b_v <= m1_v; m1b_t <= m1_t; m1b_c <= m1_c;
+            for (int i = 0; i < 2; i = i + 1) begin m1b_max[i] <= m1_max[i]; m1b_sc[i] <= m1_sc[i]; m1b_vs[i] <= m1_vs[i]; end
+            // m1b -> m2: the distance to the largest, capped
+            m2_v <= m1b_v; m2_t <= m1b_t; m2_c <= m1b_c;
             // (the largest is at least the score: the difference is not negative)
             m2_diff[0] <= (|m1_diff0[28:17]) ? DIFF_LIM : m1_diff0[16:0];
             m2_diff[1] <= (|m1_diff1[28:17]) ? DIFF_LIM : m1_diff1[16:0];
-            m2_vs[0] <= m1_vs[0]; m2_vs[1] <= m1_vs[1];
+            m2_vs[0] <= m1b_vs[0]; m2_vs[1] <= m1b_vs[1];
             // m2 -> m2b: * kap (S0, S1), whose operands went in at m2
             m2b_v <= m2_v; m2b_t <= m2_t; m2b_c <= m2_c;
             for (int i = 0; i < 2; i = i + 1) m2b_vs[i] <= m2_vs[i];
@@ -1756,10 +1776,10 @@ module llm_engine (
                 a2b_we <= 1'b1; a2b_waddr <= m8_t;
                 a2b_wdata <= {sm_w[5], sm_w[4], sm_w[3], sm_w[2], sm_w[1], sm_w[0]};
             end
-            if (sm_busy && !sm_more && !m1_v && !m2_v && !m2b_v && !m3_v && !m4_v && !m4b_v && !m5_v && !m6_v && !m7_v && !m8_v) sm_busy <= 1'b0;
+            if (sm_busy && !sm_more && !m1_v && !m1b_v && !m2_v && !m2b_v && !m3_v && !m4_v && !m4b_v && !m5_v && !m6_v && !m7_v && !m8_v) sm_busy <= 1'b0;
         end
         if (reset) begin
-            sm_busy <= 1'b0; m2_v <= 1'b0; m2b_v <= 1'b0; m3_v <= 1'b0; m4_v <= 1'b0; m4b_v <= 1'b0; m5_v <= 1'b0; m6_v <= 1'b0; m7_v <= 1'b0; m8_v <= 1'b0;
+            sm_busy <= 1'b0; m1b_v <= 1'b0; m2_v <= 1'b0; m2b_v <= 1'b0; m3_v <= 1'b0; m4_v <= 1'b0; m4b_v <= 1'b0; m5_v <= 1'b0; m6_v <= 1'b0; m7_v <= 1'b0; m8_v <= 1'b0;
         end      // (last: only what it names is reset)
     end
     // the divisions (Go << 11) / tot, head by head, one bit a cycle
