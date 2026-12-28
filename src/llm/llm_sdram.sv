@@ -171,6 +171,25 @@ module llm_sdram #(
         initial $error("llm_sdram: a wait does not fit its counter");
     end endgenerate
 
+    // The command's address and bank, every cycle, from the state alone: the SDRAM reads them
+    // only with a command, and each state's commands take one address (S_INIT: PRECHARGE ALL's
+    // A10, then LOAD MODE's mode; S_IDLE: ACTIVE's row and bank (a REFRESH reads none); S_RUN:
+    // slot 0 the READ or WRITE, A10 its auto-precharge, slot 1 the next row's ACTIVE; S_REF:
+    // ACTIVE again, for a run it paused)
+    always @(posedge clk) begin
+        if (reset) begin sdram_ba <= 2'd0; sdram_addr <= 11'd0; end
+        else case (state)
+            S_INIT:  begin sdram_ba <= 2'd0; sdram_addr <= (init_step == 4'd3) ? {4'b0000, CL[2:0], 1'b0, 3'b010} : 11'h400; end
+            S_IDLE:  begin sdram_ba <= req_a[9:8]; sdram_addr <= req_a[20:10]; end
+            S_RUN:   begin
+                sdram_ba <= ptr[9:8];
+                sdram_addr <= (slot == 2'd0) ? {row_end || last_burst || owed == 4'd8, 2'b00, ptr[7:0]} : ptr[20:10];
+            end
+            S_REF:   begin sdram_ba <= ptr[9:8]; sdram_addr <= ptr[20:10]; end
+            default: ;
+        endcase
+    end
+
     // read capture: beat k of a READ driven at edge E is sampled at E + CL + CAP + k.
     // It is marked at index CL + CAP - 1 + k when the READ goes out, and sampled
     // when it reaches index 0.
@@ -182,7 +201,7 @@ module llm_sdram #(
         if (reset) begin
             state <= S_INIT; cnt <= 5'd0; cnt_clr <= 1'b0; init_step <= 4'd0;
             init_cnt <= 16'd0; init_wait <= (INIT_CYCLES == 0); ref_tick <= 1'b0;
-            cmd <= C_NOP; dq_oe <= 1'b0; sdram_dqm <= 4'b1111; sdram_ba <= 2'd0; sdram_addr <= 11'd0;
+            cmd <= C_NOP; dq_oe <= 1'b0; sdram_dqm <= 4'b1111;
             ref_cnt <= 11'd0; owed <= 4'd0; ref_left <= 4'd0; resume <= 1'b0;
             we_run <= 1'b0; ptr <= 21'd0; first <= 21'd0; last <= 21'd0; slot <= 2'd0; open <= 1'b0; more <= 1'b0;
             wbeat <= 2'd0; wactive <= 1'b0; wword <= 21'd0; wr_next_r <= 1'b0;
@@ -235,15 +254,14 @@ module llm_sdram #(
                 S_INIT: begin
                     // 200 us, PRECHARGE ALL, 2 x AUTO REFRESH, LOAD MODE
                     if (init_step == 4'd0 && init_wait) begin
-                        cmd <= C_PRE; sdram_addr[10] <= 1'b1; cnt_clr <= 1'b1; init_step <= 4'd1;
+                        cmd <= C_PRE; cnt_clr <= 1'b1; init_step <= 4'd1;
                     end else if (init_step == 4'd1 && cnt_v >= T_RP) begin
                         cmd <= C_REF; cnt_clr <= 1'b1; init_step <= 4'd2;
                     end else if (init_step == 4'd2 && cnt_v >= T_RFC) begin
                         cmd <= C_REF; cnt_clr <= 1'b1; init_step <= 4'd3;
                     end else if (init_step == 4'd3 && cnt_v >= T_RFC) begin
                         // burst 4, sequential, CAS latency CL, burst writes
-                        cmd <= C_MRS; sdram_ba <= 2'd0;
-                        sdram_addr <= {4'b0000, CL[2:0], 1'b0, 3'b010};
+                        cmd <= C_MRS;
                         cnt_clr <= 1'b1; init_step <= 4'd4;
                     end else if (init_step == 4'd4 && cnt_v >= T_MRD) begin
                         state <= S_IDLE;
@@ -258,8 +276,6 @@ module llm_sdram #(
                         run_n  <= req_n;
                         ptr    <= {req_a[20:2], 2'b00};
                         cmd    <= C_ACT;
-                        sdram_ba   <= req_a[9:8];
-                        sdram_addr <= req_a[20:10];
                         open <= 1'b1;
                         cnt_clr <= 1'b1; state <= S_WAIT;
                     end else if (idle_ref) begin
@@ -282,9 +298,7 @@ module llm_sdram #(
                     slot <= slot + 2'd1;
                     if (slot == 2'd0) begin
                         cmd        <= we_run ? C_WRITE : C_READ;
-                        sdram_ba   <= ptr[9:8];
                         // A10: auto-precharge when the run leaves this row, or ends here
-                        sdram_addr <= {row_end || last_burst || owed == 4'd8, 2'b00, ptr[7:0]};
                         more       <= !last_burst && owed != 4'd8;
                         open       <= !(row_end || last_burst || owed == 4'd8);
                         bmask <= bmask_nx; wmask <= bmask;
@@ -299,8 +313,6 @@ module llm_sdram #(
                     end
                     if (slot == 2'd1 && more && !open) begin
                         cmd <= C_ACT;                         // the next row, in the next bank
-                        sdram_ba   <= ptr[9:8];
-                        sdram_addr <= ptr[20:10];
                         open <= 1'b1;
                     end
                     if (slot == 2'd3 && !more) begin
@@ -329,7 +341,7 @@ module llm_sdram #(
                         cmd <= C_REF; ref_left <= ref_left - 4'd1; cnt_clr <= 1'b1;
                     end else if (resume) begin
                         resume <= 1'b0;
-                        cmd <= C_ACT; sdram_ba <= ptr[9:8]; sdram_addr <= ptr[20:10];
+                        cmd <= C_ACT;
                         open <= 1'b1; state <= S_WAIT;
                     end else state <= S_IDLE;
                 end

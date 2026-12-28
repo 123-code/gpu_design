@@ -1820,6 +1820,12 @@ module llm_engine (
     reg  [23:0] dv_d;                    // this head's tot (tot is still while the divider runs)
     wire [27:0] dv_try = {dv_rem[26:0], dv_num[27]};
     wire        dv_bit = (dv_try >= {4'd0, dv_d});
+    // the next head's divisor and numerator, ready long before its turn (a head takes 28 cycles;
+    // tot and go_ are still while the divider runs)
+    reg [23:0] dv_dn;
+    reg [27:0] dv_numn;
+    always @(posedge clk)
+        for (int c = 0; c < H - 1; c = c + 1) if (dv_h == c) begin dv_numn <= {1'b0, go_[c + 1], 11'd0}; dv_dn <= tot[c + 1]; end
     always @(posedge clk) begin
         if (dv_go) begin
             dv_busy <= 1'b1; dv_h <= 0; dv_n <= 5'd27; dv_rem <= 0; dv_num <= {1'b0, go_[0], 11'd0}; dv_q <= 0;
@@ -1833,7 +1839,7 @@ module llm_engine (
                 if (dv_h == H - 1) dv_busy <= 1'b0;
                 else begin
                     dv_h <= dv_h + 3'd1; dv_n <= 5'd27; dv_rem <= 0; dv_q <= 0;
-                    for (int c = 0; c < H - 1; c = c + 1) if (dv_h == c) begin dv_num <= {1'b0, go_[c + 1], 11'd0}; dv_d <= tot[c + 1]; end
+                    dv_num <= dv_numn; dv_d <= dv_dn;
                 end
             end else dv_n <= dv_n - 5'd1;
         end
