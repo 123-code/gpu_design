@@ -792,7 +792,7 @@ position.
 | Measured in simulation (Verilator), 8 users | |
 |---|---|
 | a whole story, 255 positions | every word and all 16,065 checkpoints equal to the model |
-| cycles | 425.8 M, 1.67 M a position (1.20 M at the first, 2.15 M at the last) |
+| cycles | 425.9 M, 1.67 M a position (1.20 M at the first, 2.15 M at the last), with the board's CAP 1 and the read word late on the pins |
 | share of the SDRAM's one word a cycle | 96% |
 | words per second, all users together | 517 at 108 MHz (the board's clock), 388 at 81 MHz, 259 at 54 MHz |
 
@@ -863,33 +863,43 @@ the bitstream (gowin_pack takes it). Nothing here has run on hardware.
 
 | yosys 0.71, nextpnr-himbaechel 0.11, placed and routed | decode engine | available |
 |---|---|---|
-| LUT4 | 12,716 (61%) | 20,736 |
-| ALU | 4,226 (27%) | 15,552 |
-| DFF | 9,258 (59%) | 15,552 |
+| LUT4 | 13,046 (62%) | 20,736 |
+| ALU | 4,504 (28%) | 15,552 |
+| DFF | 9,406 (60%) | 15,552 |
 | BSRAM | 46 (100%) | 46 |
 | RAM16SDP4 | 54 (8%) | 648 |
 | MULT18X18 / MULT9X9 | 6 / 67 | 48 / 96 |
-| every path, slow / typical corner | 113.8 / 121.4 MHz | |
-| the same with nextpnr seeds 5 and 13 | 108.5 / 114.5, 108.5 / 119.1 MHz | |
+| every path, slow / typical corner | 112.4 / 119.2 MHz | |
+| the same with nextpnr seeds 5 and 13 | 121.5 / 131.7, 112.2 / 116.9 MHz | |
 | with the multiply taken as 6 ns, not 4 | the same, on all three | |
-| sys_clk Fmax as nextpnr reports it | 137.2 MHz | |
+| sys_clk Fmax as nextpnr reports it | 150.5 MHz | |
 | the clock llm_top's PLL makes | 108 MHz | |
 
 At 108 MHz the engine makes 517 tokens a second for its 8 users: the
 simulation's cycles at the board's clock, where the SDRAM's bandwidth (539)
 is the only limit. Every path closes at the slow corner on all three
-placements tried: with 0.47 ns to spare on `build_llm.sh`'s own, 0.04 ns on
-the other two. No path goes through a multiply: every multiplier has its own
+placements tried, with 0.36 ns to spare on `build_llm.sh`'s own and the least
+of the three. No path goes through a multiply: every multiplier has its own
 input and output registers on, so a slower multiply would not change these.
 What is still assumed is those registers' setup and clock-to-output (0.5 ns),
 and that the multiply fits between them; neither tool has Gowin's timing for
-it. The SDRAM's pins are not timed by either tool, and they matter more at
-108 MHz: a read has half a cycle, 4.6 ns, for the clock's way out, the
-SDRAM's access time and the data's way back (9 ns at 54; see
-[Board fit](#board-fit)). `llm_sdram`'s CAP samples a cycle later, at a cycle
-more a run.
+it.
 
-From 84.5 MHz to 113.8 on the main build, the cuts that mattered most:
+The SDRAM's pins are not timed by either tool, and they matter more at 108
+MHz. With the SDRAM on the inverted clock, a read word has half a cycle,
+4.6 ns, from the SDRAM's clock edge to the controller's (9 ns at 54; see
+[Board fit](#board-fit)); a CAS-latency-3 SDRAM's access time is longer than
+that alone. So the board samples it a cycle later (`llm_sdram`'s CAP 1, a
+cycle more a run). The testbenches' SDRAM model can put the word on the bus
+late, from D_AC after its clock edge to D_OH after the next: with a typical
+5.4 ns access and 2.7 ns hold (this chip's are not at hand), CAP 1 reads
+every word right for a round trip through the pins of 2.0 to 8.0 ns (tried
+in steps; 1.5 and 8.5 fail), and CAP 0 for none. `make sim-llm-sdram` runs
+4 ns, and the engine's simulation runs the board's case. If the board's
+round trip falls outside that, the SDRAM clock's phase (the PLL's CLKOUTP)
+is the next knob.
+
+From 84.5 MHz to 112.4 on the main build, the cuts that mattered most:
 
 - Every multiplier's own registers on: the four shared 18x18s (two had been
   inferred, with no registers), the PP's two, the embedding's and softmax's
@@ -914,7 +924,9 @@ From 84.5 MHz to 113.8 on the main build, the cuts that mattered most:
   parameters and the datapath's kind loaded with its request; the shared
   multipliers' turn one-hot and two cycles late; the rotation's rounding
   folded into its stored products; the query's and SiLU's rounding a
-  register after the product.
+  register after the product; the PP's clips saturating on flags worked
+  out before the rounding; the cache writer's next address ready long
+  before its turn.
 
 From 53.6 MHz to 84.5, earlier, the cuts that mattered most:
 

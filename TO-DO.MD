@@ -141,18 +141,18 @@ the simulated chip (`make sim-llm`). Next:
    for 8 users with no host, bit for bit against `software/llm_int.py`
    (`make sim-llm-engine`), and `PACK=1 bash oss_build/build_llm.sh` makes its
    bitstream, at 108 MHz, where the SDRAM is the only limit (517 tokens/s).
-   Every path closes at 113.8 MHz at the slow corner (108.5 with nextpnr seeds
-   5 and 13), and no path goes through a multiply (docs/blackwell.md "A decode
-   engine with no host"). Not done: a host script for `llm_top`'s UART
-   protocol (load the image with 'W', start with 'S', print the 'T' words;
-   `software/llm_engine.py` already builds the image, which takes about 7
-   minutes at 115200 baud), and a run. The SDRAM's pins (item 2) matter more at
-   108 MHz than at 54: a read has half a cycle, 4.6 ns, for the clock out, the
-   access and the data back. If the board reads wrong words where the
-   simulation is right, try `llm_sdram`'s CAP = 1 (the word sampled a cycle
-   later, at a cycle more a run) before the PLL phase of item 2. The engine's
-   placements are close: two of the three seeds tried closed with 0.04 ns to
-   spare, so a change anywhere can move a path over.
+   Every path closes at 112.4 MHz at the slow corner (121.5 and 112.2 with
+   nextpnr seeds 5 and 13), and no path goes through a multiply
+   (docs/blackwell.md "A decode engine with no host"). Not done: a host script
+   for `llm_top`'s UART protocol (load the image with 'W', start with 'S',
+   print the 'T' words; `software/llm_engine.py` already builds the image,
+   which takes about 7 minutes at 115200 baud), and a run. The SDRAM's pins
+   (item 2) matter more at 108 MHz than at 54: the read word is sampled a cycle
+   later than an ideal bus would allow (`llm_sdram`'s CAP 1), which in
+   simulation reads right for a round trip through the pins of 2.0 to 8.0 ns
+   with a typical SDRAM's 5.4 ns access and 2.7 ns hold. If the board reads
+   wrong words where the simulation is right, the PLL phase of item 2 is next.
+   Every build changes the placement: time each one with `oss_build/sta.py`.
 4. **Bigger tensor-core kernels.** --tc code is larger than FMAC code, which
    put deep models past the 256-word ROM (fuzz rejected ~1 in 4); since Dec 2026
    they run as segments (above). Folding the peeled first MMA into the loop
