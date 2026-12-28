@@ -80,11 +80,11 @@ module tb;
                 end
         end
         repeat (2000) @(posedge clk);      // a refresh or two more, idle
-        if (chip.violations != 0) errors = errors + 1;
+        if (chip.violations != 0 || dut.u_sdram.check_errors != 0) errors = errors + 1;
         if (errors == 0)
             $display("RESULT: PASS - llm_top: %0d blocks of 64 words written over the UART, each answered 'K', every word in the SDRAM, protocol clean", BLOCKS);
         else
-            $display("RESULT: FAIL - llm_top: %0d errors, %0d protocol violations", errors, chip.violations);
+            $display("RESULT: FAIL - llm_top: %0d errors, %0d protocol violations, %0d controller check errors", errors, chip.violations, dut.u_sdram.check_errors);
         $finish;
     end
 endmodule

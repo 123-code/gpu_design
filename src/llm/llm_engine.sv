@@ -607,17 +607,14 @@ module llm_engine (
     // each; in simulation, the same three registers here
     wire [NDSP * 8 * 18 - 1:0] p3_flat;
 `ifdef SYNTH
-    // user 0's inputs come through a mux (the queries, a head's softmax weights or XB): it ends at
-    // a register here, which its 8 multipliers take as B unregistered (B through the multiplier
-    // into its output register: the same cycle as the others)
-    reg [71:0] x2_0_q;
-    always @(posedge clk) x2_0_q <= x2_df[71:0];
+    // (user 0's inputs come through a mux, the queries, a head's softmax weight (a register,
+    // a2b_sel) or XB, on dp_kind: one LUT, into the multipliers' B registers as the others')
     genvar gpi, gpj;
     for (gpi = 0; gpi < NDSP; gpi = gpi + 1) begin : pu
         for (gpj = 0; gpj < 8; gpj = gpj + 1) begin : pj
-            MULT9X9 #(.AREG(1'b1), .BREG(gpi == 0 ? 1'b0 : 1'b1), .OUT_REG(1'b1), .PIPE_REG(1'b0), .ASIGN_REG(1'b0),
+            MULT9X9 #(.AREG(1'b1), .BREG(1'b1), .OUT_REG(1'b1), .PIPE_REG(1'b0), .ASIGN_REG(1'b0),
                       .BSIGN_REG(1'b0), .SOA_REG(1'b0), .MULT_RESET_MODE("SYNC")) m (
-                .A(w2_df[9 * gpj +: 9]), .B(gpi == 0 ? x2_0_q[9 * gpj +: 9] : x2_df[9 * (8 * gpi + gpj) +: 9]),
+                .A(w2_df[9 * gpj +: 9]), .B(x2_df[9 * (8 * gpi + gpj) +: 9]),
                 .SIA(9'd0), .SIB(9'd0),
                 .ASIGN(1'b1), .BSIGN(1'b1), .ASEL(1'b0), .BSEL(1'b0), .CE(1'b1), .CLK(clk), .RESET(1'b0),
                 .DOUT(p3_flat[18 * (8 * gpi + gpj) +: 18]), .SOA(), .SOB());

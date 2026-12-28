@@ -130,9 +130,9 @@ module tb;
             end
         end
         repeat (3) @(posedge clk);       // the last word comes with the end of running
-        $fwrite(fo, "V %0d\n", chip.violations);
+        $fwrite(fo, "V %0d\n", chip.violations + ctrl.check_errors);     // (the controller's own checks count too)
         $fclose(fo);
-        $display("done: %0d SDRAM protocol violations", chip.violations);
+        $display("done: %0d SDRAM protocol violations, %0d controller check errors", chip.violations, ctrl.check_errors);
         $finish;
     end
 endmodule

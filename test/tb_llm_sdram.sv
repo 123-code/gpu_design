@@ -153,11 +153,11 @@ module tb;
         if (chip.refreshes + 8 < cycles / T_REFI) begin
             $display("refresh fell behind"); errors = errors + 1;
         end
-        if (errors == 0 && chip.violations == 0)
+        if (errors == 0 && chip.violations == 0 && dut.check_errors == 0)
             $display("RESULT: PASS - llm_sdram: 400 random runs and 16 raced with a refresh exact, protocol clean, %.1f%% of a word a cycle on long reads",
                      100.0 * words_long / cycles_long);
         else
-            $display("RESULT: FAIL - %0d wrong words, %0d protocol violations", errors, chip.violations);
+            $display("RESULT: FAIL - %0d wrong words, %0d protocol violations, %0d controller check errors", errors, chip.violations, dut.check_errors);
         $finish;
     end
 endmodule

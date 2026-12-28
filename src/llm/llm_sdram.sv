@@ -82,6 +82,27 @@ module llm_sdram #(
     reg [4:0]  cnt;                      // cycles in this state (stops at 31: every wait below is 31 or less)
     reg        cnt_clr;                  // the state started a cycle ago: cnt reads 0 (cnt_v), and is 1 next
     wire [4:0] cnt_v = cnt_clr ? 5'd0 : cnt;
+    // cnt_v >= T for each wait T (1..31), without a compare in the cycle: cnt_v only steps by one
+    // (stopping at 31) or starts again at 0 (cnt_clr), so cnt_v >= T is !cnt_clr and last cycle's
+    // cnt_v >= T - 1
+    reg  ge_rp_r, ge_rfc_r, ge_mrd_r, ge_rcd_r, ge_wr_r, ge_rd_r, ge_rfc1_r;
+    always @(posedge clk) begin
+        ge_rp_r  <= cnt_v >= T_RP - 1;           ge_rfc_r <= cnt_v >= T_RFC - 1;     ge_mrd_r <= cnt_v >= T_MRD - 1;
+        ge_rcd_r <= cnt_v >= T_RCD - 2;          ge_wr_r  <= cnt_v >= T_WR + T_RP - 1;
+        ge_rd_r  <= cnt_v >= CL + CAP + T_RP - 1; ge_rfc1_r <= cnt_v >= T_RFC - 2;
+    end
+    wire ge_rp = ge_rp_r && !cnt_clr, ge_rfc = ge_rfc_r && !cnt_clr, ge_mrd = ge_mrd_r && !cnt_clr;
+    wire ge_rcd1 = ge_rcd_r && !cnt_clr;                                   // cnt_v >= T_RCD - 1
+    wire ge_drain = (we_run ? ge_wr_r : ge_rd_r) && !cnt_clr;              // cnt_v >= drain_n
+    wire ge_rfc1 = ge_rfc1_r && !cnt_clr;                                  // cnt_v >= T_RFC - 1
+`ifndef SYNTH
+    // the controller's own checks (the testbenches fail on any)
+    integer check_errors = 0;
+    always @(posedge clk) if (!reset && (ge_rp != (cnt_v >= T_RP) || ge_rfc != (cnt_v >= T_RFC) || ge_mrd != (cnt_v >= T_MRD)
+                                         || ge_rcd1 != (cnt_v >= T_RCD - 1) || ge_rfc1 != (cnt_v >= T_RFC - 1)
+                                         || ge_drain != (cnt_v >= (we_run ? T_WR + T_RP : CL + CAP + T_RP))))
+    begin $error("llm_sdram: a wait's flag differs from its compare"); check_errors = check_errors + 1; end
+`endif
     reg [15:0] init_cnt;                 // power-up's 200 us
     reg        init_wait;                // init_cnt has reached INIT_CYCLES
     reg        ref_tick;                 // a refresh falls due in this cycle (ref_cnt at T_REFI - 1)
@@ -148,9 +169,9 @@ module llm_sdram #(
     wire       w_beat0 = (state == S_RUN) && (slot == 2'd0) && we_run && bmask[0];
     // the ends of the waits, and the refreshes paid: one where a REF goes out
     wire [4:0] drain_n    = we_run ? T_WR + T_RP : CL + CAP + T_RP;
-    wire       idle_ref   = (state == S_IDLE) && !req && (owed != 4'd0) && (cnt_v >= T_RP);
-    wire       drain_done = (state == S_DRAIN) && (cnt_v >= drain_n);
-    wire       ref_done   = (state == S_REF) && (cnt_v >= T_RFC - 1);
+    wire       idle_ref   = (state == S_IDLE) && !req && (owed != 4'd0) && ge_rp;
+    wire       drain_done = (state == S_DRAIN) && ge_drain;
+    wire       ref_done   = (state == S_REF) && ge_rfc1;
     wire       ref_pay    = idle_ref || (drain_done && owed == 4'd8) || (ref_done && ref_left != 4'd0);
     // wr_next is a register: the same function of the state as w_beat0 || (wactive && wmask[wbeat]),
     // worked out a cycle ahead (checked against that in simulation), so the engine's and the
@@ -158,8 +179,9 @@ module llm_sdram #(
     reg        wr_next_r;
     assign wr_next = wr_next_r;
 `ifndef SYNTH
-    always @(posedge clk) if (!reset && state != S_INIT && wr_next_r != (w_beat0 || (wactive && wmask[wbeat])))
-        $error("llm_sdram: wr_next predicted wrong");
+    always @(posedge clk) if (!reset && state != S_INIT && wr_next_r != (w_beat0 || (wactive && wmask[wbeat]))) begin
+        $error("llm_sdram: wr_next predicted wrong"); check_errors = check_errors + 1;
+    end
 `endif
     // the scheme needs S_WAIT to last 3 cycles or more (last, then bmask_pre, then the first beat)
     generate if (T_RCD < 3) begin : t_rcd_check
@@ -167,6 +189,7 @@ module llm_sdram #(
     end endgenerate
     // cnt stops at 31, init_cnt has 16 bits, ref_tick looks 2 cycles ahead
     generate if (T_RFC > 31 || T_RP > 31 || T_MRD > 31 || T_RCD > 31 || T_WR + T_RP > 31 || CL + CAP + T_RP > 31
+                 || T_RP < 1 || T_MRD < 1 || T_RFC < 2 || T_WR + T_RP < 1
                  || INIT_CYCLES > 65535 || T_REFI < 3 || T_REFI > 2047) begin : wait_check
         initial $error("llm_sdram: a wait does not fit its counter");
     end endgenerate
@@ -199,7 +222,7 @@ module llm_sdram #(
 
     always @(posedge clk) begin
         if (reset) begin
-            state <= S_INIT; cnt <= 5'd0; cnt_clr <= 1'b0; init_step <= 4'd0;
+            state <= S_INIT; cnt <= 5'd0; cnt_clr <= 1'b1; init_step <= 4'd0;   // (cnt_v 0, then 1, 2, ...)
             init_cnt <= 16'd0; init_wait <= (INIT_CYCLES == 0); ref_tick <= 1'b0;
             cmd <= C_NOP; dq_oe <= 1'b0; sdram_dqm <= 4'b1111;
             ref_cnt <= 11'd0; owed <= 4'd0; ref_left <= 4'd0; resume <= 1'b0;
@@ -233,7 +256,7 @@ module llm_sdram #(
 
             // ---- wr_next for the next cycle: S_WAIT's last cycle (beat 0 of the first burst),
             // slot 3 before another burst (its beat 0), slot 0 (beat 1), beats 1 and 2 (beats 2, 3)
-            wr_next_r <= (state == S_WAIT && cnt_v >= T_RCD - 1 && we_run && bmask_pre[0])
+            wr_next_r <= (state == S_WAIT && ge_rcd1 && we_run && bmask_pre[0])
                       || (state == S_RUN && slot == 2'd3 && more && we_run && bmask[0])
                       || (state == S_RUN && slot == 2'd0 && we_run && bmask[1])
                       || (wactive && wbeat == 2'd1 && wmask[2])
@@ -255,15 +278,15 @@ module llm_sdram #(
                     // 200 us, PRECHARGE ALL, 2 x AUTO REFRESH, LOAD MODE
                     if (init_step == 4'd0 && init_wait) begin
                         cmd <= C_PRE; cnt_clr <= 1'b1; init_step <= 4'd1;
-                    end else if (init_step == 4'd1 && cnt_v >= T_RP) begin
+                    end else if (init_step == 4'd1 && ge_rp) begin
                         cmd <= C_REF; cnt_clr <= 1'b1; init_step <= 4'd2;
-                    end else if (init_step == 4'd2 && cnt_v >= T_RFC) begin
+                    end else if (init_step == 4'd2 && ge_rfc) begin
                         cmd <= C_REF; cnt_clr <= 1'b1; init_step <= 4'd3;
-                    end else if (init_step == 4'd3 && cnt_v >= T_RFC) begin
+                    end else if (init_step == 4'd3 && ge_rfc) begin
                         // burst 4, sequential, CAS latency CL, burst writes
                         cmd <= C_MRS;
                         cnt_clr <= 1'b1; init_step <= 4'd4;
-                    end else if (init_step == 4'd4 && cnt_v >= T_MRD) begin
+                    end else if (init_step == 4'd4 && ge_mrd) begin
                         state <= S_IDLE;
                     end
                 end
@@ -287,7 +310,7 @@ module llm_sdram #(
 
                 S_WAIT: begin
                     last <= first + {2'd0, run_n} - 21'd1;    // (the same value again on a resume)
-                    if (cnt_v >= T_RCD - 1) begin               // the READ/WRITE goes out at ACT + T_RCD
+                    if (ge_rcd1) begin                         // the READ/WRITE goes out at ACT + T_RCD
                         bmask <= bmask_pre;
                         slot <= 2'd0; state <= S_RUN;
                     end
